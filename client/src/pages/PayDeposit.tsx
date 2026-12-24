@@ -37,6 +37,8 @@ import { Button } from "@/components/ui/button";
 import { en } from "@/i18n/translations/en";
 import { es } from "@/i18n/translations/es";
 import { AddonCatalogPicker, CatalogAddonsSummary, selectedCatalogAddons } from "@/components/AddonCatalogPicker";
+import { surchargeLabel } from "@shared/surcharge";
+import { useSurcharge } from "@/hooks/useSurcharge";
 import { addonIncludedIn, INCLUDED_LABEL, withoutIncludedAddons } from "@shared/addonRules";
 
 const COPY = {
@@ -320,6 +322,13 @@ export default function PayDeposit() {
     { enabled: Boolean(booking) && /^\d{4}-\d{2}-\d{2}$/.test(slotDate) }
   );
 
+  // The rate the date being looked at would bring, said before it is chosen.
+  const slotSurcharge = useSurcharge(slotDate);
+  const slotNotice =
+    slotSurcharge && booking?.surchargeAllowed
+      ? t.surcharge.slotNotice.replace("{label}", surchargeLabel(slotSurcharge, locale))
+      : null;
+
   const preview = useMemo(() => {
     if (!booking || booking.quote.type == null || booking.quote.sqft == null) return null;
     if (catalog?.enabled) {
@@ -337,13 +346,15 @@ export default function PayDeposit() {
         },
         subtotalCents,
         booking.pricing,
-        booking.priceLock
+        booking.priceLock,
+        booking.surcharge
       );
       let totalCents = quote.totalCents;
       if (booking.coupon?.percentOff) totalCents -= Math.round((totalCents * booking.coupon.percentOff) / 100);
       else if (booking.coupon?.amountOff) totalCents = Math.max(100, totalCents - dollarsToCents(booking.coupon.amountOff));
       return {
         base: quote.base,
+        surcharge: quote.surcharge,
         grandfathered: quote.grandfathered,
         extrasTotal: quote.extrasTotal,
         total: centsToDollars(totalCents),
@@ -361,11 +372,13 @@ export default function PayDeposit() {
         frequency: booking.quote.frequency as never,
       },
       booking.pricing,
-      booking.priceLock
+      booking.priceLock,
+      booking.surcharge
     );
     const withCoupon = applyCouponToTotal(quote.total, booking.coupon);
     return {
       base: quote.base,
+      surcharge: quote.surcharge,
       grandfathered: quote.grandfathered,
       extrasTotal: quote.extrasTotal,
       total: withCoupon.total,
@@ -674,6 +687,9 @@ export default function PayDeposit() {
                   value={slotDate}
                   onChange={e => setSlotDate(e.target.value)}
                 />
+                {slotNotice && (
+                  <p className="rounded-xl bg-[#FDF8F3] px-4 py-3 text-sm font-semibold text-[#3d3733]">{slotNotice}</p>
+                )}
                 {slotDate && availability.isLoading && (
                   <div className="flex min-h-16 items-center justify-center">
                     <Loader2 className="h-5 w-5 animate-spin text-[#F26D5B]" />
@@ -829,6 +845,12 @@ export default function PayDeposit() {
               <p className="mt-1 text-xs font-semibold text-[#2f9e6e]">
                 {booking.priceLock?.source === "custom" ? c.agreedPrice : c.lockedPrice}
               </p>
+            )}
+            {booking.surcharge && preview.surcharge > 0 && (
+              <div className="mt-1.5 flex justify-between gap-3 text-[#7a716b]" data-testid="surcharge-line">
+                <span>{surchargeLabel(booking.surcharge, locale)}</span>
+                <span>+{money(preview.surcharge)}</span>
+              </div>
             )}
             {preview.extrasTotal > 0 && (
               <div className="mt-1.5 flex justify-between text-[#7a716b]">

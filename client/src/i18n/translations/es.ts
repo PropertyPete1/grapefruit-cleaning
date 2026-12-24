@@ -366,7 +366,15 @@ export const es: Dictionary = {
     garage: "Barrido de cochera",
     organization: "Organización del hogar",
   },
+  surcharge: {
+    bannerTitle: "Tarifas de días festivos: {dates}",
+    bannerNote: "Según la fecha de su limpieza. Los precios de esta lista no cambian y los extras no se ven afectados.",
+    slotNotice: "{label} aplica en esta fecha. Se suma al precio base cuando elija la hora.",
+  },
   quote: {
+    serviceDate: "Fecha de su limpieza (opcional)",
+    serviceDateHint: "El precio depende del día de la limpieza. Elija una fecha para ver el precio exacto.",
+    serviceDatePast: "Esa fecha ya pasó. Elija hoy o una fecha posterior.",
     title: "Su cotización instantánea",
     subtitle: "Responda unas preguntas rápidas: su estimado se actualiza en tiempo real.",
     estimateLabel: "Precio estimado",

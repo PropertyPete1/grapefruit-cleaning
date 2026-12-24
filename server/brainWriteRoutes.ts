@@ -38,6 +38,8 @@ import { publicOrigin } from "./publicOrigin";
 import { sendDepositLinkEmail } from "./emails";
 import { SERVICE_NAMES } from "./routers/booking";
 import { moveConfirmedBooking, notifyEffectiveScheduleMove } from "./rescheduling";
+import { createdSurchargeLine } from "./surcharge";
+import { dollarsToCents } from "@shared/money";
 
 /** What a handler resolved to; guardedWrite sends (and may replay) it. */
 interface WriteResult {
@@ -378,6 +380,7 @@ async function createBookingHandler(req: Request): Promise<WriteResult> {
           customerName: identity.firstName,
           customerEmail: identity.email,
           basePrice: result.basePrice,
+          surcharge: createdSurchargeLine(result.surcharge, locale),
           deposit: result.depositEstimate,
           payUrl: result.payUrl,
           expiresOn: result.expiresAt.toISOString().slice(0, 10),
@@ -408,9 +411,16 @@ async function createBookingHandler(req: Request): Promise<WriteResult> {
 
 // ---------- POST /api/brain/bookings/:id/reschedule ----------
 
-const RESCHEDULE_FIELDS = ["actor", "date", "time"] as const;
+const RESCHEDULE_FIELDS = ["actor", "date", "time", "confirmNewTotal"] as const;
 
-/** Uses the same atomic move, audit, reminder reset and notification path as Admin. */
+/**
+ * Uses the same atomic move, audit, reminder reset and notification path as Admin.
+ *
+ * A date that brings or drops a holiday rate changes the price, and this API
+ * never changes a price silently: the move is refused with 409 naming the old
+ * and new totals until the caller repeats it with `confirmNewTotal` (dollars)
+ * equal to the new one.
+ */
 async function rescheduleBookingHandler(req: Request): Promise<WriteResult> {
   const id = bookingIdOf(req, "no such booking — nothing was rescheduled");
   const body = bodyOf(req);
@@ -420,6 +430,14 @@ async function rescheduleBookingHandler(req: Request): Promise<WriteResult> {
   if (!DATE_SHAPE.test(date)) refuse(400, "the date must look like 2026-09-01");
   const time = requiredString(body, "time", 5, "a time is required — say when the job starts");
   if (!TIME_SHAPE.test(time)) refuse(400, "the time must look like 10:00, on a 24-hour clock");
+
+  const confirmNewTotal = body.confirmNewTotal;
+  if (
+    confirmNewTotal !== undefined &&
+    (typeof confirmNewTotal !== "number" || !Number.isFinite(confirmNewTotal) || confirmNewTotal <= 0)
+  ) {
+    refuse(400, "confirmNewTotal must be the new total in dollars");
+  }
 
   const booking = await db.getBookingById(id);
   if (!booking) refuse(404, "no such booking — nothing was rescheduled");
@@ -433,6 +451,7 @@ async function rescheduleBookingHandler(req: Request): Promise<WriteResult> {
       actor: { type: "brain", label: actor },
       note: actor,
       action: "brain_moved",
+      ...(typeof confirmNewTotal === "number" ? { confirmedTotalCents: dollarsToCents(confirmNewTotal) } : {}),
     });
     await notifyEffectiveScheduleMove({ before: moved.before, after: moved.after, note: actor });
   } catch (error) {
@@ -441,6 +460,9 @@ async function rescheduleBookingHandler(req: Request): Promise<WriteResult> {
     }
     if (error instanceof TRPCError && error.code === "CONFLICT") {
       refuse(409, "Another booking already holds that date and time.");
+    }
+    if (error instanceof TRPCError && error.code === "PRECONDITION_FAILED") {
+      refuse(409, `${error.message} Send confirmNewTotal with the new total to go ahead — nothing was rescheduled.`);
     }
     if (error instanceof TRPCError) refuse(400, error.message);
     throw error;

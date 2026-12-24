@@ -27,7 +27,7 @@ import {
   parseDurationConfig,
   type DurationConfig,
 } from "@shared/duration";
-import { LEAD_TIME_SETTING_KEY, parseLeadTimeHours } from "@shared/leadTime";
+import { LEAD_TIME_SETTING_KEY, parseLeadTimeHours, todayInBookingZone } from "@shared/leadTime";
 import { LUNCH_SETTING_KEY, parseLunchBreak, parseSchedule, SCHEDULE_SETTING_KEY } from "@shared/schedule";
 import * as db from "../db";
 import { assertRateLimit, clientIp } from "../antiSpam";
@@ -50,6 +50,8 @@ import { lookupPropertySqft } from "../property";
 import { publicOrigin } from "../publicOrigin";
 import { mintBookingRescheduleUrl } from "../rescheduleAccess";
 import { getStripe } from "../stripe";
+import { surchargeOfBooking, surchargeRuleState, type SurchargeSnapshotRow } from "@shared/surcharge";
+import { loadSurchargeRules, resolveSurcharge, surchargeColumns, surchargeEmailLine } from "../surcharge";
 import { publicProcedure, router } from "../_core/trpc";
 import { bookingAddonSnapshots, loadAddonCatalog, resolveSelectedAddons } from "../addonCatalog";
 import { centsToDollars, depositCents, dollarsToCents, exactDollars, legacyWholeDollars } from "@shared/money";
@@ -63,6 +65,25 @@ const quoteInputSchema = z.object({
   extras: z.array(z.string().min(1).max(100)).max(50),
   frequency: z.enum(["onetime", "weekly", "biweekly", "monthly"]),
 });
+
+/** The quote plus the day of the cleaning, which decides any holiday rate. */
+const calculateInputSchema = quoteInputSchema.extend({
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
+});
+
+/** A surcharge as the public pages show it: percent and labels, never the owner's name for it. */
+function publicSurcharge(surcharge: { percent: number; labelEn: string; labelEs: string }) {
+  return { percent: surcharge.percent, labelEn: surcharge.labelEn, labelEs: surcharge.labelEs };
+}
+
+/** The surcharge line on a booking's confirmation, or null. */
+function bookedSurcharge(booking: SurchargeSnapshotRow) {
+  const applied = surchargeOfBooking(booking);
+  return applied ? { ...publicSurcharge(applied), amount: centsToDollars(applied.amountCents) } : null;
+}
 
 // The customer-facing names live in ../names — a leaf module, so the add-on
 // rule and the emails can read them without importing this router. They are
@@ -154,11 +175,12 @@ export function occupiedIntervals(
 
 export const bookingRouter = router({
   /** Server-side authoritative quote calculation. */
-  calculate: publicProcedure.input(quoteInputSchema).query(async ({ input }) => {
+  calculate: publicProcedure.input(calculateInputSchema).query(async ({ input }) => {
     // The service's own work is never an add-on on top of it.
     assertNoDuplicateAddons(input.type, input.extras);
     const config = await loadPricingConfig();
     const catalog = await loadAddonCatalog(false);
+    const surcharge = await resolveSurcharge(input.date);
     if (catalog.enabled) {
       const selected = await resolveSelectedAddons(input.extras);
       return calculateCatalogQuote(
@@ -170,14 +192,28 @@ export const bookingRouter = router({
           frequency: input.frequency,
         },
         selected.subtotalCents,
-        config
+        config,
+        null,
+        surcharge
       );
     }
-    return calculateQuote({ ...input, extras: legacyExtras(input.extras) }, config);
+    return calculateQuote({ ...input, extras: legacyExtras(input.extras) }, config, null, surcharge);
   }),
 
   /** Live pricing configuration (tiers, extras, discounts, deposit rate) for public pages. */
   pricingConfig: publicProcedure.query(async () => loadPricingConfig()),
+
+  /**
+   * The holiday / surge ranges still to come, for the public pages: the live
+   * quote prices the chosen date with them and the pricing page announces
+   * them. The owner's private name for a range stays on the server.
+   */
+  surchargeRules: publicProcedure.query(async () => {
+    const today = todayInBookingZone();
+    return (await loadSurchargeRules())
+      .filter(rule => ["active", "upcoming"].includes(surchargeRuleState(rule, today)))
+      .map(rule => ({ ...rule, name: rule.labelEn }));
+  }),
 
   /** Dynamic bilingual add-on catalog; `enabled` controls the reversible rollout. */
   addonCatalog: publicProcedure.query(async () => loadAddonCatalog(false)),
@@ -370,6 +406,9 @@ export const bookingRouter = router({
       // other customer this is null and the catalog prices as always.
       const lockedCustomer = await findGrandfatheredCustomer({ email: input.email, phone: input.phone });
       const lockCandidate = lockFromCustomer(lockedCustomer);
+      // By the day of the cleaning, never the day of booking — and on a locked
+      // rate as much as on a catalog price.
+      const surcharge = await resolveSurcharge(input.date);
       const priceLock = lockAppliesTo(lockCandidate, input.quote.type) ? lockCandidate : null;
       const catalog = await loadAddonCatalog(false);
       const selectedCatalog = catalog.enabled ? await resolveSelectedAddons(input.quote.extras) : null;
@@ -385,9 +424,10 @@ export const bookingRouter = router({
               },
               selectedCatalog.subtotalCents,
               pricing,
-              priceLock
+              priceLock,
+              surcharge
             )
-          : calculateQuote({ ...input.quote, sqft, extras: legacyExtras(input.quote.extras) }, pricing, priceLock);
+          : calculateQuote({ ...input.quote, sqft, extras: legacyExtras(input.quote.extras) }, pricing, priceLock, surcharge);
       const property =
         input.propertyType === "apartment"
           ? ({ verified: false, addressVerified: false } as Awaited<ReturnType<typeof lookupPropertySqft>>)
@@ -514,6 +554,8 @@ export const bookingRouter = router({
           addonsAmountCents,
           totalAmountCents: totalCents,
           depositAmountCents: exactDepositCents,
+          ...surchargeColumns(surcharge, baseAmountCents),
+          surchargeMode: "auto",
           // What the customer said about paying, kept as they said it: the
           // preference travels onto the balance invoice and the admin badges.
           paymentPreference: input.paymentPreference ?? null,
@@ -566,6 +608,7 @@ export const bookingRouter = router({
             time: input.time,
             total,
             deposit: 0,
+            surcharge: surcharge ? { ...publicSurcharge(surcharge), amount: breakdown.surcharge } : null,
             paymentPreference: input.paymentPreference ?? null,
             customerFirstName: input.firstName,
           },
@@ -658,6 +701,7 @@ export const bookingRouter = router({
           // and this page once showed $474 for a $473.99 job.
           total: exactDollars(updated.totalAmountCents, updated.totalAmount),
           deposit: exactDollars(updated.depositAmountCents, updated.depositAmount),
+          surcharge: bookedSurcharge(updated),
           paymentPreference: updated.paymentPreference ?? null,
           customerFirstName: customer?.firstName ?? "",
           email: customer?.email ?? "",
@@ -677,6 +721,7 @@ export const bookingRouter = router({
       time: booking.scheduledTime,
       total: exactDollars(booking.totalAmountCents, booking.totalAmount),
       deposit: exactDollars(booking.depositAmountCents, booking.depositAmount),
+      surcharge: bookedSurcharge(booking),
       paymentPreference: booking.paymentPreference ?? null,
     };
   }),
@@ -835,6 +880,7 @@ export async function applyConfirmationSideEffects(
         : extras.map(e => EXTRA_NAMES[e]?.[locale] ?? e),
       total: centsToDollars(booking.totalAmountCents ?? dollarsToCents(booking.totalAmount)),
       deposit: centsToDollars(booking.depositAmountCents ?? dollarsToCents(booking.depositAmount)),
+      surcharge: surchargeEmailLine(booking, locale),
       customerName: customer.firstName,
       customerEmail: customer.email ?? "",
       customerPhone: customer.phone ?? undefined,

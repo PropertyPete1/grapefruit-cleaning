@@ -542,6 +542,12 @@ export type MoveBookingScheduleInput = {
   note?: string | null;
   requestId?: number | null;
   resolveRequest?: boolean;
+  /**
+   * The one thing a move may do to the money: the holiday surcharge for the
+   * new date, already confirmed by an admin. Written only while the booking is
+   * still at the date and total that were confirmed against.
+   */
+  pricing?: { expectedDate: string | null; expectedTotalCents: number; patch: Partial<BookingInsert> } | null;
 };
 
 export type MoveBookingScheduleOutcome =
@@ -551,7 +557,8 @@ export type MoveBookingScheduleOutcome =
 
 /**
  * Moves one confirmed booking and records the immutable schedule audit in the
- * same transaction. Commercial columns are deliberately absent from the SET.
+ * same transaction. Commercial columns are deliberately absent from the SET,
+ * apart from a confirmed holiday surcharge (see `pricing`).
  */
 export async function moveBookingSchedule(input: MoveBookingScheduleInput): Promise<MoveBookingScheduleOutcome> {
   const db = requireDb(await getDb());
@@ -559,6 +566,13 @@ export async function moveBookingSchedule(input: MoveBookingScheduleInput): Prom
     const [before] = await tx.select().from(bookings).where(eq(bookings.id, input.bookingId)).limit(1);
     if (!before) return { outcome: "not_found" } as const;
     if (before.status !== "confirmed") return { outcome: "not_eligible", status: before.status } as const;
+    if (
+      input.pricing &&
+      (before.scheduledDate !== input.pricing.expectedDate ||
+        (before.totalAmountCents ?? dollarsToCents(before.totalAmount)) !== input.pricing.expectedTotalCents)
+    ) {
+      return { outcome: "not_eligible", status: before.status } as const;
+    }
 
     const result = await tx
       .update(bookings)
@@ -576,6 +590,7 @@ export async function moveBookingSchedule(input: MoveBookingScheduleInput): Prom
         // after moving, and pre-claiming here silenced its "turnover
         // rescheduled" notice on every genuine host date change.
         ...(before.kind === "ical_auto" && input.actorType !== "ical" ? { turnoverNoticeDate: input.toDate } : {}),
+        ...(input.pricing ? normalizeBookingMoney(input.pricing.patch) : {}),
       })
       .where(and(eq(bookings.id, input.bookingId), eq(bookings.status, "confirmed")));
     if (affectedRows(result) === 0) return { outcome: "not_eligible", status: before.status } as const;
@@ -1508,6 +1523,9 @@ export async function listInvoices() {
         bathrooms: bookings.bathrooms,
         extras: bookings.extras,
         notes: bookings.notes,
+        surchargePercent: bookings.surchargePercent,
+        surchargeAmountCents: bookings.surchargeAmountCents,
+        surchargeLabelEn: bookings.surchargeLabelEn,
       },
       customer: {
         firstName: customers.firstName,

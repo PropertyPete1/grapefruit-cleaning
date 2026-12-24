@@ -2,6 +2,9 @@ import { useEffect, useState } from "react";
 import { CalendarClock, CheckCircle2, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { todayInBookingZone } from "@shared/leadTime";
+import { surchargeLabel } from "@shared/surcharge";
+import { useSurcharge } from "@/hooks/useSurcharge";
+import { formatPrice } from "@/lib/formatPrice";
 import { useLocale } from "@/i18n/LocaleContext";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -17,6 +20,8 @@ export default function RescheduleRequest({ token }: { token: string }) {
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
   const [note, setNote] = useState("");
+
+  const surcharge = useSurcharge(date !== access.data?.booking.scheduledDate ? date : null);
 
   useEffect(() => {
     if (!access.data || date) return;
@@ -89,6 +94,21 @@ export default function RescheduleRequest({ token }: { token: string }) {
                 <div className="rounded-xl bg-muted p-4 font-semibold">
                   {openRequest.counterDate}{openRequest.counterTime ? ` · ${openRequest.counterTime}` : locale === "es" ? " · hora por definir" : " · time to be decided"}
                 </div>
+                {openRequest.counterPrice && (
+                  <div className="rounded-xl border border-border p-4 text-sm" data-testid="counter-price">
+                    {openRequest.counterPrice.surcharge && (
+                      <p>
+                        {surchargeLabel(openRequest.counterPrice.surcharge, locale)} — ${formatPrice(openRequest.counterPrice.surcharge.amount)}
+                      </p>
+                    )}
+                    <p className="font-semibold">
+                      {locale === "es" ? "Nuevo total" : "New total"}: ${formatPrice(openRequest.counterPrice.to)}{" "}
+                      <span className="font-normal text-muted-foreground">
+                        ({locale === "es" ? "antes" : "was"} ${formatPrice(openRequest.counterPrice.from)})
+                      </span>
+                    </p>
+                  </div>
+                )}
                 {openRequest.adminNote && <p className="text-sm text-muted-foreground">{openRequest.adminNote}</p>}
                 <Button className="w-full" disabled={accept.isPending} onClick={() => accept.mutate({ token, requestId: openRequest.id })}>
                   {accept.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -117,6 +137,13 @@ export default function RescheduleRequest({ token }: { token: string }) {
                 <Label>{locale === "es" ? "Fecha propuesta" : "Proposed date"}</Label>
                 <Input type="date" min={todayInBookingZone()} value={date} onChange={event => { setDate(event.target.value); setTime(""); }} className="mt-1.5" />
               </div>
+              {surcharge && (
+                <p className="rounded-xl bg-muted p-3 text-sm">
+                  {locale === "es"
+                    ? `${surchargeLabel(surcharge, "es")} puede aplicar en esa fecha. Si cambia su total, se lo confirmaremos por correo.`
+                    : `${surchargeLabel(surcharge, "en")} may apply on that date. If your total changes, we'll email you the new one.`}
+                </p>
+              )}
               {date && availability.isLoading && <p className="text-xs text-muted-foreground">{locale === "es" ? "Consultando disponibilidad…" : "Checking availability…"}</p>}
               {date && availability.data && (
                 <div>

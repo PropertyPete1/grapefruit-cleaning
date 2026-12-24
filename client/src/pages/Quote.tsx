@@ -25,8 +25,13 @@ import {
   Warehouse,
   AppWindow,
   Briefcase,
+  CalendarDays,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { SurchargeBanner } from "@/components/SurchargeBanner";
+import { todayInBookingZone } from "@shared/leadTime";
+import { surchargeLabel } from "@shared/surcharge";
+import { useSurcharge } from "@/hooks/useSurcharge";
 import { RECURRING_UNLOCK_NOTE } from "@shared/returningCustomer";
 import { addonIncludedIn, includedInServiceLabel, withoutIncludedAddons } from "@shared/addonRules";
 import { Input } from "@/components/ui/input";
@@ -179,6 +184,11 @@ export default function Quote() {
   /** Apartments price by the unit's own size, which only the customer knows. */
   const needsUnitSqft = isUnit && enteredSqft == null;
 
+  /** The day of the cleaning. Optional, but a holiday rate goes by it, so the quote needs it to be exact. */
+  const [serviceDate, setServiceDate] = useState("");
+  const datePast = serviceDate !== "" && serviceDate < todayInBookingZone();
+  const surcharge = useSurcharge(serviceDate);
+
   const pricing = usePricing();
   const catalogQuery = trpc.booking.addonCatalog.useQuery();
   const catalog = catalogQuery.data;
@@ -193,10 +203,10 @@ export default function Quote() {
         (sum, addon) => sum + addon.startingPriceCents,
         0
       );
-      return calculateCatalogQuote({ type, bedrooms, bathrooms, sqft, frequency }, subtotalCents, pricing);
+      return calculateCatalogQuote({ type, bedrooms, bathrooms, sqft, frequency }, subtotalCents, pricing, null, surcharge);
     }
-    return calculateQuote({ type, bedrooms, bathrooms, sqft, extras: extras as ExtraId[], frequency }, pricing);
-  }, [type, bedrooms, bathrooms, sqft, extras, frequency, pricing, catalog]);
+    return calculateQuote({ type, bedrooms, bathrooms, sqft, extras: extras as ExtraId[], frequency }, pricing, null, surcharge);
+  }, [type, bedrooms, bathrooms, sqft, extras, frequency, pricing, catalog, surcharge]);
 
   const stepTitles = [t.quote.steps.type, t.quote.steps.details, t.quote.steps.extras, t.quote.steps.result];
   const totalSteps = stepTitles.length;
@@ -245,6 +255,7 @@ export default function Quote() {
     if (address.trim()) params.set("address", address.trim());
     if (city.trim()) params.set("city", city.trim());
     if (zip.trim()) params.set("zip", zip.trim());
+    if (serviceDate && !datePast) params.set("date", serviceDate);
     navigate(`${path("booking")}?${params.toString()}`);
   };
 
@@ -570,6 +581,27 @@ export default function Quote() {
                         </p>
                       )}
                     </div>
+
+                    {/* Date of the cleaning — decides any holiday rate */}
+                    <div>
+                      <label className="flex items-center gap-2 font-medium text-foreground" htmlFor="quote-service-date">
+                        <CalendarDays className="h-5 w-5 text-primary" /> {t.quote.serviceDate}
+                      </label>
+                      <Input
+                        id="quote-service-date"
+                        type="date"
+                        min={todayInBookingZone()}
+                        value={serviceDate}
+                        onChange={e => setServiceDate(e.target.value)}
+                        className="mt-3 h-11 rounded-xl"
+                      />
+                      {datePast ? (
+                        <p className="mt-2 text-xs text-destructive">{t.quote.serviceDatePast}</p>
+                      ) : (
+                        <p className="mt-2 text-xs text-muted-foreground">{t.quote.serviceDateHint}</p>
+                      )}
+                      <SurchargeBanner className="mt-3" />
+                    </div>
                   </div>
                 </motion.div>
               )}
@@ -682,12 +714,18 @@ export default function Quote() {
                           <AnimatedPrice value={breakdown.total} />
                         </div>
                         <p className="mt-1 text-sm text-muted-foreground">{t.quote.perCleaning}</p>
+                        {surcharge && breakdown.surcharge > 0 && (
+                          <p className="mt-3 text-sm font-semibold text-foreground" data-testid="quote-surcharge">
+                            {surchargeLabel(surcharge, locale)} — ${formatPrice(breakdown.surcharge)}
+                          </p>
+                        )}
                         <p className="mt-3 text-xs leading-relaxed text-muted-foreground" data-testid="recurring-unlock-note">
                           {RECURRING_UNLOCK_NOTE[locale]}
                         </p>
                       </>
                     )}
                   </div>
+                  {!serviceDate && !breakdown.customQuote && <SurchargeBanner className="mx-auto mt-5 max-w-sm" />}
                   {catalog?.enabled && extras.length > 0 && (
                     <div className="mx-auto mt-5 max-w-sm rounded-2xl border bg-card p-4 text-left">
                       <CatalogAddonsSummary catalog={catalog} locale={locale} selectedKeys={extras} />
@@ -770,6 +808,12 @@ export default function Quote() {
                   <span className="text-background/60">{t.quote.steps.type}</span>
                   <span className="font-medium">${formatPrice(breakdown.base)}</span>
                 </div>
+                {surcharge && breakdown.surcharge > 0 && (
+                  <div className="flex justify-between gap-3" data-testid="surcharge-line">
+                    <span className="text-background/60">{surchargeLabel(surcharge, locale)}</span>
+                    <span className="font-medium">${formatPrice(breakdown.surcharge)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span className="text-background/60">
                     {bedrooms} {t.quote.bedrooms.toLowerCase()} · {bathrooms} {t.quote.bathrooms.toLowerCase()} · {sqft.toLocaleString()} ft²

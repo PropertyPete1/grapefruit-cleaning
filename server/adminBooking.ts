@@ -49,7 +49,9 @@ import { lookupPropertySqft } from "./property";
 import { plausibleVerifiedSqft, type PropertyType } from "@shared/property";
 import { lockAppliesTo, lockFromBookingOverride, lockFromCustomer, type PriceLock } from "@shared/priceLock";
 import { findGrandfatheredCustomer, grandfatheredColumns } from "./priceLock";
+import { surchargeOfBooking, type AppliedSurcharge, type SurchargeSnapshotRow } from "@shared/surcharge";
 import { loadPricingConfig, loadSchedulingRules, occupiedIntervals } from "./routers/booking";
+import { resolveSurcharge, surchargeColumns } from "./surcharge";
 
 /** A deposit-link token: 24 random bytes, the same strength as an invoice's. */
 export function generateDepositToken(): string {
@@ -111,6 +113,12 @@ export interface AdminBookingInput {
    * figure and who set it. Admin only — the public form has no such field.
    */
   customPrice?: { amount: number; reason: string; byUserId: number };
+  /**
+   * Whether the holiday / surge rate for the cleaning's date applies. On
+   * unless the owner unchecks it, on locked and custom prices too; unchecked,
+   * the booking never picks one up, whatever date the customer then chooses.
+   */
+  applySurcharge?: boolean;
 }
 
 export interface AdminBookingResult {
@@ -131,6 +139,8 @@ export interface AdminBookingResult {
   grandfathered: { customerName: string; basePrice: number } | null;
   /** Set when the owner priced this booking by hand: the per-visit figure and the reason. */
   customPrice: { basePrice: number; reason: string } | null;
+  /** The holiday / surge rate on the held date, when one applied. */
+  surcharge: (AppliedSurcharge & { amount: number }) | null;
 }
 
 /** The one message the owner sees when the slot will not take this booking. */
@@ -187,7 +197,8 @@ export function computeBasePrice(
   sqft: number,
   pricing: PricingConfig,
   extras: ExtraId[] = [],
-  lock: PriceLock | null = null
+  lock: PriceLock | null = null,
+  surcharge: { percent: number } | null = null
 ) {
   return calculateQuote(
     {
@@ -199,7 +210,8 @@ export function computeBasePrice(
       frequency: input.frequency ?? "onetime",
     },
     pricing,
-    lock
+    lock,
+    surcharge
   );
 }
 
@@ -264,7 +276,8 @@ export function resolveEffectiveSqft(args: {
 /**
  * Re-prices an existing booking from its own facts — service, size, extras
  * snapshot, frequency, coupon — at a grandfathered rate (or, with null, back at
- * the catalog). The extras keep the amount they were booked at. A deposit the
+ * the catalog). The extras keep the amount they were booked at, and a holiday
+ * surcharge keeps its percentage and follows the new base. A deposit the
  * customer has already paid is kept as paid; one still owed follows the new
  * total (and stays zero for a cash choice).
  */
@@ -283,7 +296,7 @@ export async function repriceBookingMoney(
     depositAmountCents: number | null;
     stripePaymentIntentId: string | null;
     paymentPreference: string | null;
-  },
+  } & SurchargeSnapshotRow,
   lock: PriceLock | null
 ): Promise<{
   totalCents: number;
@@ -291,6 +304,7 @@ export async function repriceBookingMoney(
   depositKept: boolean;
   discountAppliedCents: number;
   baseCents: number;
+  surchargeCents: number;
 } | null> {
   if (!booking.serviceType || booking.sqft == null) return null;
   const pricing = await loadPricingConfig();
@@ -303,11 +317,14 @@ export async function repriceBookingMoney(
     sqft: booking.sqft,
     frequency,
   };
+  const surcharge = surchargeOfBooking(booking);
   let baseCents: number;
+  let surchargeCents: number;
   let totalCents: number;
   if (booking.addonsAmountCents != null) {
-    const breakdown = calculateCatalogQuote(quoteInput, booking.addonsAmountCents, pricing, lock);
+    const breakdown = calculateCatalogQuote(quoteInput, booking.addonsAmountCents, pricing, lock, surcharge);
     baseCents = breakdown.baseCents;
+    surchargeCents = breakdown.surchargeCents;
     totalCents = breakdown.totalCents;
   } else {
     // Rows older than the exact-cents columns: extras from their ids at today's
@@ -317,9 +334,11 @@ export async function repriceBookingMoney(
     const breakdown = calculateQuote(
       { ...quoteInput, extras: ids.filter(id => allowed.has(id)) as ExtraId[] },
       pricing,
-      lock
+      lock,
+      surcharge
     );
     baseCents = dollarsToCents(breakdown.base);
+    surchargeCents = dollarsToCents(breakdown.surcharge);
     totalCents = dollarsToCents(breakdown.total);
   }
   let discountAppliedCents = 0;
@@ -336,7 +355,7 @@ export async function repriceBookingMoney(
     : booking.paymentPreference === "cash"
       ? 0
       : depositCents(totalCents, depositRateFor(serviceType, pricing));
-  return { totalCents, depositCents: depositCentsNow, depositKept, discountAppliedCents, baseCents };
+  return { totalCents, depositCents: depositCentsNow, depositKept, discountAppliedCents, baseCents, surchargeCents };
 }
 
 /**
@@ -454,15 +473,21 @@ export async function createAdminBooking(
     if (!bookable) throw slotUnavailableError();
   }
 
+  // Resolved only for a held date. Left to the customer, the date brings its
+  // own surcharge when they pick it on the link.
+  const applySurcharge = input.applySurcharge !== false;
+  const surcharge = hasSlot && applySurcharge ? await resolveSurcharge(input.date) : null;
   const breakdown = priceable
     ? computeBasePrice(
         { serviceType: input.serviceType!, frequency: input.frequency, bedrooms: input.bedrooms, bathrooms: input.bathrooms },
         effectiveSqft!,
         pricing,
         [],
-        priceLock
+        priceLock,
+        surcharge
       )
     : null;
+  const baseAmountCents = breakdown ? dollarsToCents(breakdown.base) : null;
   const coupon = breakdown ? await applyCoupon(breakdown.total, input.couponCode) : null;
   // Per-type rate: an Airbnb turnover prices its deposit at 0 whatever the dial says.
   const deposit = coupon ? depositFor(coupon.total, depositRateFor(input.serviceType, pricing)) : null;
@@ -546,6 +571,10 @@ export async function createAdminBooking(
       // arrives, and again at payment. Never shown to anyone as a price.
       totalAmount: coupon?.total ?? 0,
       depositAmount: deposit ?? 0,
+      baseAmountCents,
+      addonsAmountCents: breakdown ? 0 : null,
+      ...surchargeColumns(surcharge, baseAmountCents),
+      surchargeMode: applySurcharge ? "auto" : "waived",
       status: "pending_deposit",
       couponCode: coupon?.couponCode ?? input.couponCode?.trim().toUpperCase(),
       discountApplied: coupon?.discountApplied ?? 0,
@@ -591,5 +620,6 @@ export async function createAdminBooking(
         ? { customerName: priceLock.customerName, basePrice: centsToDollars(priceLock.basePriceCents) }
         : null,
     customPrice: custom ? { basePrice: centsToDollars(custom.cents), reason: custom.reason } : null,
+    surcharge: surcharge ? { ...surcharge, amount: breakdown?.surcharge ?? 0 } : null,
   };
 }

@@ -8,6 +8,16 @@ import { sendRescheduleConfirmationEmails } from "./emails";
 import { publicOrigin } from "./publicOrigin";
 import { mintBookingRescheduleUrl } from "./rescheduleAccess";
 import { finalizeBooking, loadSchedulingRules } from "./routers/booking";
+import {
+  assertNotInvoiced,
+  assertPriceConfirmed,
+  changesPrice,
+  surchargeChangeForDate,
+  surchargeEmailLine,
+  type CounterPricing,
+  type SurchargeChange,
+} from "./surcharge";
+import { exactDollars, moneyCents } from "@shared/money";
 
 const DATE_SHAPE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME_SHAPE = /^\d{2}:\d{2}$/;
@@ -95,7 +105,35 @@ export async function validateScheduleTarget(args: {
   return { ...args.target, estimatedHours };
 }
 
-export async function moveConfirmedBooking(args: {
+/** An admin's say on the holiday rate when a booking changes date. */
+export interface SurchargeDecision {
+  /** The checkbox: whether the new date's rate applies. Defaults to on, unless waived on this booking. */
+  applySurcharge?: boolean;
+  /** The new total the admin was shown and accepted; required whenever the price moves. */
+  confirmedTotalCents?: number | null;
+}
+
+/** The price change a new date brings, refused unless the admin confirmed its total. */
+async function confirmedChange(
+  booking: NonNullable<Awaited<ReturnType<typeof db.getBookingById>>>,
+  toDate: string,
+  decision: SurchargeDecision
+): Promise<SurchargeChange | null> {
+  const { change } = await surchargeChangeForDate(booking, toDate, decision.applySurcharge);
+  if (changesPrice(change)) await assertNotInvoiced(booking);
+  assertPriceConfirmed(change, decision.confirmedTotalCents);
+  return change;
+}
+
+/**
+ * Moves a confirmed booking. A new date can bring a holiday rate or drop one;
+ * an unconfirmed price change is refused before anything moves.
+ *
+ * `counterPricing` is for a customer accepting an admin's counter-offer: the
+ * price is the one the admin confirmed when making it, so nothing is resolved
+ * or confirmed again. Null there means the counter kept the price.
+ */
+export async function moveConfirmedBooking(args: SurchargeDecision & {
   bookingId: number;
   target: ScheduleTarget;
   actor: ScheduleActor;
@@ -104,9 +142,14 @@ export async function moveConfirmedBooking(args: {
   resolveRequest?: boolean;
   overrideLeadTime?: boolean;
   action?: string;
+  counterPricing?: CounterPricing | null;
 }) {
   const booking = await db.getBookingById(args.bookingId);
   assertConfirmed(booking);
+  const change =
+    args.counterPricing !== undefined
+      ? (args.counterPricing?.change ?? null)
+      : await confirmedChange(booking, args.target.date, args);
   const target = await validateScheduleTarget({
     booking,
     target: args.target,
@@ -126,6 +169,15 @@ export async function moveConfirmedBooking(args: {
       note: args.note,
       requestId: args.requestId,
       resolveRequest: args.resolveRequest,
+      ...(change
+        ? {
+            pricing: {
+              expectedDate: args.counterPricing ? args.counterPricing.fromDate : booking.scheduledDate,
+              expectedTotalCents: change.fromTotalCents,
+              patch: change.patch,
+            },
+          }
+        : {}),
     });
     if (result.outcome === "not_found") {
       throw new TRPCError({ code: "NOT_FOUND", message: "Booking not found." });
@@ -155,6 +207,8 @@ export async function notifyEffectiveScheduleMove(args: {
     locale,
     origin: publicOrigin(),
   });
+  const from = moneyCents(args.before.totalAmountCents, args.before.totalAmount);
+  const to = moneyCents(args.after.totalAmountCents, args.after.totalAmount);
   const employee = args.after.employeeId ? await db.getEmployeeById(args.after.employeeId) : null;
   return sendRescheduleConfirmationEmails({
     bookingId: args.after.id,
@@ -167,6 +221,14 @@ export async function notifyEffectiveScheduleMove(args: {
     toDate: args.after.scheduledDate ?? "",
     toTime: args.after.scheduledTime,
     note: args.note,
+    priceChange:
+      from !== to
+        ? {
+            from: exactDollars(args.before.totalAmountCents, args.before.totalAmount),
+            to: exactDollars(args.after.totalAmountCents, args.after.totalAmount),
+            surcharge: surchargeEmailLine(args.after, locale),
+          }
+        : null,
     rescheduleUrl: access.url,
     employeeName: employee ? `${employee.firstName} ${employee.lastName}`.trim() : null,
     employeeEmail: employee?.email,
@@ -203,7 +265,7 @@ export async function createCustomerRescheduleRequest(args: {
   return { booking, requestId: result.requestId };
 }
 
-export async function approveRescheduleRequest(args: {
+export async function approveRescheduleRequest(args: SurchargeDecision & {
   requestId: number;
   actor: ScheduleActor;
   note?: string | null;
@@ -220,13 +282,15 @@ export async function approveRescheduleRequest(args: {
     target,
     actor: args.actor,
     note: args.note,
+    applySurcharge: args.applySurcharge,
+    confirmedTotalCents: args.confirmedTotalCents,
     requestId: request.id,
     resolveRequest: true,
     action: target.time ? "request_approved" : "request_approved_pending_time",
   });
 }
 
-export async function counterRescheduleRequest(args: {
+export async function counterRescheduleRequest(args: SurchargeDecision & {
   requestId: number;
   actor: ScheduleActor;
   target: ScheduleTarget;
@@ -240,10 +304,15 @@ export async function counterRescheduleRequest(args: {
   const booking = await db.getBookingById(request.bookingId);
   assertConfirmed(booking);
   await validateScheduleTarget({ booking, target: args.target });
+  // Confirmed now, applied when the customer accepts: they see this total on
+  // the offer, and a range edited in between does not change it.
+  const change = await confirmedChange(booking, args.target.date, args);
+  const counterPricing: CounterPricing | null = change ? { fromDate: booking.scheduledDate, change } : null;
   await db.updateBookingRescheduleRequest(request.id, {
     status: "countered",
     counterDate: args.target.date,
     counterTime: args.target.time,
+    counterPricing: counterPricing ? JSON.stringify(counterPricing) : null,
     adminNote: args.note ?? null,
     resolvedByUserId: args.actor.userId ?? null,
     resolvedAt: null,
@@ -261,7 +330,7 @@ export async function counterRescheduleRequest(args: {
     toTime: args.target.time,
     note: args.note ?? null,
   });
-  return { booking, request: { ...request, status: "countered" as const, counterDate: args.target.date, counterTime: args.target.time } };
+  return { booking, change, request: { ...request, status: "countered" as const, counterDate: args.target.date, counterTime: args.target.time } };
 }
 
 export async function declineRescheduleRequest(args: {

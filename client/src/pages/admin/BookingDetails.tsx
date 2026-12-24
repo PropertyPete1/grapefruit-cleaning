@@ -38,6 +38,9 @@ import {
 } from "./adminShared";
 import { ApplyGrandfatheredRateDialog, type RateSuggestion } from "./ApplyGrandfatheredRateDialog";
 import { PaidInCashDialog } from "./PaidInCashDialog";
+import { BookingSurchargeDialog } from "./BookingSurchargeDialog";
+import { surchargeLabel, surchargeOfBooking } from "@shared/surcharge";
+import { useSurcharge } from "@/hooks/useSurcharge";
 
 /** The booking-list row shape this panel reads (admin.bookings output). */
 export interface BookingDetailsRow {
@@ -80,6 +83,14 @@ export interface BookingDetailsRow {
   grandfatheredSuggestion?: RateSuggestion | null;
   /** The price the owner agreed by hand for this booking — the figure, the reason, and who set it. */
   customPrice?: { amount: number; reason: string; setBy: string | null; setAt?: Date | string | null } | null;
+  scheduledDate?: string | null;
+  /** The holiday / surge rate this booking was priced with, from its own snapshot. */
+  surchargePercent?: number | null;
+  surchargeAmountCents?: number | null;
+  surchargeName?: string | null;
+  surchargeLabelEn?: string | null;
+  surchargeLabelEs?: string | null;
+  surchargeMode?: "auto" | "waived" | null;
 }
 
 /** The statuses whose price can still change — the same set the server enforces. */
@@ -218,6 +229,10 @@ export function BookingDetails({ row }: { row: BookingDetailsRow }) {
   const [changingRate, setChangingRate] = useState(false);
   const grandfathered = row.grandfatheredBaseCents != null;
   const canReprice = REPRICEABLE.has(row.status) && row.serviceType != null && row.sqft != null;
+  const surcharge = surchargeOfBooking(row);
+  const dateRate = useSurcharge(row.scheduledDate);
+  /** Set while the dialog that switches the holiday rate is open: what it would switch to. */
+  const [surchargeTo, setSurchargeTo] = useState<boolean | null>(null);
   const [payingCash, setPayingCash] = useState(false);
   const airbnb = isAirbnbBooking(row);
   const chosenCash = row.paymentPreference === "cash";
@@ -381,6 +396,31 @@ export function BookingDetails({ row }: { row: BookingDetailsRow }) {
             </button>
           </div>
         )}
+        {(surcharge || dateRate) && (
+          <Row
+            label={surcharge ? surchargeLabel(surcharge, "en") : "Holiday rate"}
+            value={
+              <span className="inline-flex flex-wrap items-center justify-end gap-1.5" data-testid="surcharge-row">
+                <span>
+                  {surcharge
+                    ? fmtMoney(surcharge.amountCents / 100)
+                    : row.surchargeMode === "waived"
+                      ? "Taken off this booking"
+                      : "Not on this booking"}
+                </span>
+                {REPRICEABLE.has(row.status) && (surcharge || dateRate) && (
+                  <button
+                    type="button"
+                    onClick={() => setSurchargeTo(!surcharge)}
+                    className="text-[11px] font-semibold text-primary underline"
+                  >
+                    {surcharge ? "Remove" : "Apply"}
+                  </button>
+                )}
+              </span>
+            }
+          />
+        )}
         {row.paymentStatus && <Row label="Payment" value={<PaymentStatusBadge status={row.paymentStatus} />} />}
         {chosenCash && <Row label="Customer chose" value="Cash — collect in person" />}
         {row.couponCode && (
@@ -422,6 +462,9 @@ export function BookingDetails({ row }: { row: BookingDetailsRow }) {
       {row.notes && <NotesBlock notes={row.notes} />}
 
       {editing && <EditContactDialog row={row} onClose={() => setEditing(false)} />}
+      {surchargeTo !== null && (
+        <BookingSurchargeDialog booking={row} apply={surchargeTo} onClose={() => setSurchargeTo(null)} />
+      )}
       {payingCash && <PaidInCashDialog booking={row} onClose={() => setPayingCash(false)} />}
       {changingRate && <ApplyGrandfatheredRateDialog row={row} onClose={() => setChangingRate(false)} />}
     </div>

@@ -67,9 +67,30 @@ export interface BookingEmailData {
    * figure and the reason noted. Owner notification only, like grandfathered.
    */
   customPrice?: { basePrice: number; reason: string } | null;
+  /** The holiday / surge rate inside the total, already labelled in the customer's language. */
+  surcharge?: SurchargeLine | null;
 }
 
 const fmtUsd = (n: number) => `$${n.toFixed(0)} USD`;
+
+/** "Holiday rate (+20%)" and what it added, in dollars. */
+export interface SurchargeLine {
+  label: string;
+  amount: number;
+}
+
+/** Shown to the cent: this line explains a price, so it must match the quote page exactly. */
+const fmtExactUsd = (n: number) => `$${n.toFixed(2)} USD`;
+
+/** "Holiday rate (+20%) — $26.00 USD", or no line at all. */
+function surchargeLines(surcharge: SurchargeLine | null | undefined): string[] {
+  return surcharge ? [`${surcharge.label} — ${fmtExactUsd(surcharge.amount)}`] : [];
+}
+
+/** The same line under a bill whose service line already contains it. */
+function includedSurchargeLines(surcharge: SurchargeLine | null | undefined, locale: "en" | "es"): string[] {
+  return surchargeLines(surcharge).map(line => `${line} (${locale === "es" ? "incluido en el total" : "included in the total"})`);
+}
 
 /**
  * Optional provenance for a send, recorded alongside it in the email log.
@@ -451,6 +472,7 @@ export function buildCustomerConfirmation(data: BookingEmailData): { subject: st
         data.address ? `Dirección: ${data.address}` : ``,
         ``,
         `RESUMEN DE PAGO`,
+        ...surchargeLines(data.surcharge),
         `Total estimado: ${fmtUsd(data.total)}`,
         ...(payingCash
           ? [`Eligió pagar en efectivo: ${fmtUsd(data.total)} se paga el día de su limpieza. No se cobró ningún depósito.`]
@@ -495,6 +517,7 @@ export function buildCustomerConfirmation(data: BookingEmailData): { subject: st
       data.address ? `Address: ${data.address}` : ``,
       ``,
       `PAYMENT SUMMARY`,
+      ...surchargeLines(data.surcharge),
       `Estimated total: ${fmtUsd(data.total)}`,
       ...(payingCash
         ? [`You chose to pay in cash: ${fmtUsd(data.total)} is due at your cleaning. No deposit was charged.`]
@@ -654,6 +677,7 @@ export function buildOwnerNotification(data: BookingEmailData): { title: string;
       ...(data.customPrice
         ? [`Price: CUSTOM PRICE — $${data.customPrice.basePrice.toFixed(2)} per cleaning (${data.customPrice.reason}), not the catalog price`]
         : []),
+      ...surchargeLines(data.surcharge),
       ``,
       `Customer: ${data.customerName}`,
       `Email: ${data.customerEmail}`,
@@ -738,6 +762,20 @@ export interface RescheduleEmailData {
   rescheduleUrl?: string;
   employeeName?: string | null;
   employeeEmail?: string | null;
+  /** Set when the new date changes the price: a holiday rate came on or off. */
+  priceChange?: { from: number; to: number; surcharge?: SurchargeLine | null } | null;
+}
+
+/** What the move does to the price, for the customer. Never on the cleaner's copy. */
+function priceChangeLines(data: Pick<RescheduleEmailData, "priceChange" | "locale">): string[] {
+  const change = data.priceChange;
+  if (!change) return [];
+  return [
+    ...surchargeLines(change.surcharge),
+    data.locale === "es"
+      ? `Nuevo total: ${fmtExactUsd(change.to)} (antes ${fmtExactUsd(change.from)})`
+      : `New total: ${fmtExactUsd(change.to)} (was ${fmtExactUsd(change.from)})`,
+  ];
 }
 
 function scheduleLabel(locale: "en" | "es", date: string, time?: string | null): string {
@@ -760,6 +798,7 @@ export function buildRescheduleConfirmation(data: RescheduleEmailData): { subjec
         `NUEVO HORARIO`,
         next,
         data.fromDate ? `Horario anterior: ${scheduleLabel("es", data.fromDate, data.fromTime)}` : ``,
+        ...priceChangeLines(data),
         data.note ? `Nota: ${data.note}` : ``,
         ``,
         data.rescheduleUrl ? `¿Necesita solicitar otro cambio? ${data.rescheduleUrl}` : ``,
@@ -781,6 +820,7 @@ export function buildRescheduleConfirmation(data: RescheduleEmailData): { subjec
       `NEW SCHEDULE`,
       next,
       data.fromDate ? `Previous schedule: ${scheduleLabel("en", data.fromDate, data.fromTime)}` : ``,
+      ...priceChangeLines(data),
       data.note ? `Note: ${data.note}` : ``,
       ``,
       data.rescheduleUrl ? `Need to request another change? ${data.rescheduleUrl}` : ``,
@@ -873,12 +913,14 @@ export async function sendRescheduleRequestReceived(data: RescheduleEmailData): 
 
 export async function sendRescheduleCounterEmail(data: RescheduleEmailData): Promise<boolean> {
   const next = scheduleLabel(data.locale, data.toDate, data.toTime);
+  const price = priceChangeLines(data).map(line => `${line}\n`).join("");
+  const priceBlock = price ? `\n${price}` : "";
   const subject = data.locale === "es"
     ? `Nueva opción para su limpieza — ${data.reference}`
     : `A new option for your cleaning — ${data.reference}`;
   const body = data.locale === "es"
-    ? `Hola ${data.customerName},\n\nKaryme propone ${next}. Su cita todavía no cambia. Revise y acepte la propuesta aquí:\n${data.rescheduleUrl}\n${data.note ? `\nNota: ${data.note}` : ""}`
-    : `Hi ${data.customerName},\n\nKaryme proposes ${next}. Your appointment has not changed yet. Review and accept the proposal here:\n${data.rescheduleUrl}\n${data.note ? `\nNote: ${data.note}` : ""}`;
+    ? `Hola ${data.customerName},\n\nKaryme propone ${next}. Su cita todavía no cambia. Revise y acepte la propuesta aquí:\n${data.rescheduleUrl}\n${priceBlock}${data.note ? `\nNota: ${data.note}` : ""}`
+    : `Hi ${data.customerName},\n\nKaryme proposes ${next}. Your appointment has not changed yet. Review and accept the proposal here:\n${data.rescheduleUrl}\n${priceBlock}${data.note ? `\nNote: ${data.note}` : ""}`;
   return deliverEmail(data.customerEmail, subject, body, undefined, {
     emailType: "reschedule_counter",
     bookingId: data.bookingId,
@@ -936,6 +978,8 @@ export interface BalanceEmailData {
   cashUrl?: string;
   /** "cash" once the customer chose to pay in person — the email then says so instead of asking. */
   paymentPreference?: "online" | "cash" | null;
+  /** The holiday / surge rate inside the booking's total, labelled in the customer's language. */
+  surcharge?: SurchargeLine | null;
 }
 
 /** The customer's name for a bill, from the caller or built from service and date. */
@@ -1073,6 +1117,7 @@ export function buildBalanceDueEmail(data: BalanceEmailData): { subject: string;
         ``,
         `RESUMEN DE PAGO`,
         ...balanceChargeLines(data, "es"),
+        ...includedSurchargeLines(data.surcharge, "es"),
         showDeposit ? `Total: ${fmtUsd(data.total)}` : undefined,
         showDeposit ? `Depósito ya pagado: ${fmtUsd(data.deposit)}` : undefined,
         showDeposit ? `Saldo restante a pagar: ${fmtUsd(data.balance)}` : `Total a pagar: ${fmtUsd(data.balance)}`,
@@ -1112,6 +1157,7 @@ export function buildBalanceDueEmail(data: BalanceEmailData): { subject: string;
       ``,
       `PAYMENT SUMMARY`,
       ...balanceChargeLines(data, "en"),
+      ...includedSurchargeLines(data.surcharge, "en"),
       showDeposit ? `Total: ${fmtUsd(data.total)}` : undefined,
       showDeposit ? `Deposit already paid: ${fmtUsd(data.deposit)}` : undefined,
       showDeposit ? `Remaining balance due: ${fmtUsd(data.balance)}` : `Total due: ${fmtUsd(data.balance)}`,
@@ -1190,6 +1236,7 @@ export function buildPaymentReceiptEmail(
         ``,
         `DETALLE`,
         ...balanceChargeLines(data, "es"),
+        ...includedSurchargeLines(data.surcharge, "es"),
         showDeposit ? `Total del servicio: ${fmtUsd(data.total)}` : undefined,
         showDeposit ? `Depósito pagado anteriormente: ${fmtUsd(data.deposit)}` : undefined,
         `Monto pagado: ${fmtUsd(data.balance)}`,
@@ -1226,6 +1273,7 @@ export function buildPaymentReceiptEmail(
       ``,
       `BREAKDOWN`,
       ...balanceChargeLines(data, "en"),
+      ...includedSurchargeLines(data.surcharge, "en"),
       showDeposit ? `Service total: ${fmtUsd(data.total)}` : undefined,
       showDeposit ? `Deposit paid earlier: ${fmtUsd(data.deposit)}` : undefined,
       `Amount paid: ${fmtUsd(data.balance)}`,
@@ -1407,6 +1455,7 @@ export function buildBalanceReminderEmail(
         `Servicio: ${ref}`,
         ...(jobless ? [] : [`Referencia: ${data.reference}`]),
         ...balanceChargeLines(data, "es"),
+        ...includedSurchargeLines(data.surcharge, "es"),
         jobless ? `Total a pagar: ${fmtUsd(data.balance)}` : `Saldo pendiente: ${fmtUsd(data.balance)}`,
         ``,
         ...payOptionsLines(data, "es", "reminder"),
@@ -1443,6 +1492,7 @@ export function buildBalanceReminderEmail(
       `Service: ${ref}`,
       ...(jobless ? [] : [`Reference: ${data.reference}`]),
       ...balanceChargeLines(data, "en"),
+      ...includedSurchargeLines(data.surcharge, "en"),
       jobless ? `Total due: ${fmtUsd(data.balance)}` : `Balance due: ${fmtUsd(data.balance)}`,
       ``,
       ...payOptionsLines(data, "en", "reminder"),
@@ -2246,6 +2296,8 @@ export interface DepositLinkEmailData {
    * email then promises a live price on the page instead of naming one.
    */
   basePrice?: number | null;
+  /** The holiday / surge rate inside `basePrice`, labelled in the customer's language. */
+  surcharge?: SurchargeLine | null;
   /** Deposit due on the base price — it moves if they add extras. */
   deposit?: number | null;
   /** The personal pay page (/pay/deposit/:token). */
@@ -2292,6 +2344,9 @@ export function buildDepositLinkEmail(data: DepositLinkEmailData): {
         ...(priced
           ? [
               { label: "Precio base", value: fmtUsd(data.basePrice!) },
+              ...(data.surcharge
+                ? [{ label: `Incluye ${data.surcharge.label}`, value: fmtExactUsd(data.surcharge.amount) }]
+                : []),
               ...(zeroDeposit
                 ? [{ label: "Depósito", value: "No se requiere" }]
                 : [{ label: "Depósito para confirmar", value: fmtUsd(data.deposit!) }]),
@@ -2311,6 +2366,9 @@ export function buildDepositLinkEmail(data: DepositLinkEmailData): {
         ...(priced
           ? [
               { label: "Base price", value: fmtUsd(data.basePrice!) },
+              ...(data.surcharge
+                ? [{ label: `Includes ${data.surcharge.label}`, value: fmtExactUsd(data.surcharge.amount) }]
+                : []),
               ...(zeroDeposit
                 ? [{ label: "Deposit", value: "None required" }]
                 : [{ label: "Deposit to confirm", value: fmtUsd(data.deposit!) }]),
