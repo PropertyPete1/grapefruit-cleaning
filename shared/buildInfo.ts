@@ -8,7 +8,7 @@
  * own hash.
  */
 export const BUILD_INFO = {
-  commit: "7b572e99fd867c01faffdfcd1a5da6b6a9ea4326",
+  commit: "573b1bdc6eb76393bf79d833f932731978e738a1",
   branch: "main",
-  builtAt: "2026-11-09T02:01:49.559Z",
+  builtAt: "2026-12-25T19:00:51.409Z",
 } as const;

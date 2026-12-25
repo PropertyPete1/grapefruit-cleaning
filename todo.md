@@ -572,3 +572,16 @@
 - [x] Synchronize the final deployment checkpoint with private GitHub main and the managed remote
 
 Production proof: release checkpoint `e06e3f04` serves PR #26 parent `7b572e99fd867c01faffdfcd1a5da6b6a9ea4326`; all three domains report production environment, builtAt `2026-11-09T02:04:13.053Z`, and fresh startedAt `2026-11-09T02:06:13.467Z`. EN/ES home, booking, admin, and invoice route shells return 200. Migration 0036 journal id `9031372`, created_at `1794185608374`, hash `aaae787aee327bd829434ea76f24cdc142d4649e0bc4138081e3eb016bc507a0` matches the committed SQL. All seven columns are nullable; the 42 existing bookings and 46 invoices retained NULL values in the new fields after migration. Focused 46 tests and full 1,796 tests passed (4 skipped); TypeScript and production build passed. No upstream application code, environment values, or customer records were modified in this deployment round.
+
+## PR #27 deployment — holiday / surge pricing
+- [x] Restore the preserved project under the new preview manager, confirm a clean working tree, then pull latest GitHub main first (`573b1bdc6eb76393bf79d833f932731978e738a1`)
+- [x] Inspect committed migration 0037 and read-only production preconditions: seven target columns absent; surge_pricing absent; journal current through 0036
+- [x] Validate exact committed 0037 SQL in an isolated schema copy, then apply only 0037 through `pnpm db:push`
+- [x] Prove all seven nullable columns and the exact migration journal record: id `9061372`, created_at `1798149422103`, SHA-256 `070f483e364e0ab796f94644ede84a1bfb92a0a079d9ad24f6f7b9c05518b55f`
+- [x] Confirm both surge ranges seeded and all 62 existing bookings unchanged; all six new booking surcharge fields remain NULL (no backfill)
+- [x] Validate 37 focused surcharge tests, clean TypeScript, full suite 1,835 passed / 4 skipped, and production build
+- [ ] Save the deployment checkpoint, publish and prove a genuine fresh production restart with `/api/version`
+- [ ] Open live EN and ES residential quotes for 2026-12-25 and verify the separate +50% holiday-rate line, without submitting a quote or booking
+- [ ] Reconfirm production journal, unchanged bookings, and GitHub/managed-source alignment
+
+Pre-release production version: PR #26 parent `7b572e99fd867c01faffdfcd1a5da6b6a9ea4326`, startedAt `2026-12-18T13:40:08.690Z`. No existing booking, invoice, payment, or customer record was manually changed. Migration 0037 only adds nullable fields and inserts the surge_pricing setting with INSERT IGNORE.
