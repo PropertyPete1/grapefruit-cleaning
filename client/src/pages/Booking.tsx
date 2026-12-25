@@ -53,6 +53,8 @@ import { RECURRING_UNLOCK_NOTE } from "@shared/returningCustomer";
 import { addonIncludedIn, includedInServiceLabel, withoutIncludedAddons } from "@shared/addonRules";
 import { smsHref } from "@shared/reviewRequest";
 import { formatPrice } from "@/lib/formatPrice";
+import { isCalendarDate, surchargeLabel } from "@shared/surcharge";
+import { useSurcharge } from "@/hooks/useSurcharge";
 import { ENTRY_BATHROOMS, ENTRY_BEDROOMS, entrySqft } from "@/lib/quoteDefaults";
 
 const SERVICE_ICONS: Record<CleaningType, typeof HomeIcon> = {
@@ -143,7 +145,13 @@ export default function Booking() {
     return VALID_FREQ.includes(q as Frequency) ? (q as Frequency) : "onetime";
   });
 
-  const [date, setDate] = useState<Date | undefined>(undefined);
+  /** Carried over from the quote page when a date was chosen there; a past or malformed one is dropped. */
+  const [date, setDate] = useState<Date | undefined>(() => {
+    const raw = params.get("date");
+    return raw && isCalendarDate(raw) && raw >= todayInBookingZone() ? new Date(`${raw}T00:00:00`) : undefined;
+  });
+  const dateString = date ? toDateString(date) : null;
+  const surcharge = useSurcharge(dateString);
   const [time, setTime] = useState<string | null>(null);
   const [form, setForm] = useState({
     firstName: "",
@@ -200,6 +208,7 @@ export default function Booking() {
     time: string;
     total: number;
     deposit: number;
+    surcharge?: { percent: number; labelEn: string; labelEs: string; amount: number } | null;
     paymentPreference?: "online" | "cash" | null;
     customerFirstName: string;
   }>(null);
@@ -272,12 +281,16 @@ export default function Booking() {
         return calculateCatalogQuote(
           { type, bedrooms, bathrooms, sqft: candidateSqft, frequency: effectiveFrequency },
           subtotalCents,
-          pricing
+          pricing,
+          null,
+          surcharge
         );
       }
       return calculateQuote(
         { type, bedrooms, bathrooms, sqft: candidateSqft, extras: extras as ExtraId[], frequency: effectiveFrequency },
-        pricing
+        pricing,
+        null,
+        surcharge
       );
     };
     const entered = calculateFor(sqft);
@@ -286,7 +299,7 @@ export default function Booking() {
       if (verified.total > entered.total) return { breakdown: verified, sqftAdjusted: true };
     }
     return { breakdown: entered, sqftAdjusted: false };
-  }, [type, bedrooms, bathrooms, sqft, extras, effectiveFrequency, verifiedSqft, pricing, catalog]);
+  }, [type, bedrooms, bathrooms, sqft, extras, effectiveFrequency, verifiedSqft, pricing, catalog, surcharge]);
   // 0 when the admin has turned deposits off, and always 0 for Airbnb (one
   // payment for the full amount after the cleaning — never a deposit); the
   // booking then confirms on submit with no Stripe step at all. Choosing cash
@@ -297,7 +310,6 @@ export default function Booking() {
   const payingCash = paymentMethod === "cash";
   const noPaymentToday = zeroDeposit || payingCash;
 
-  const dateString = date ? toDateString(date) : null;
   // Service type and size go with the date: they decide how long the job runs,
   // which is what lets the server withhold a slot too late in the day to finish
   // before closing. booking.create re-derives both and re-checks.
@@ -329,6 +341,7 @@ export default function Booking() {
               time: result.booking.time,
               total: result.booking.total,
               deposit: result.booking.deposit,
+              surcharge: result.booking.surcharge,
               paymentPreference: result.booking.paymentPreference,
               customerFirstName: result.booking.customerFirstName,
             });
@@ -519,6 +532,11 @@ export default function Booking() {
               <div className="rounded-2xl border border-border p-4">
                 <p className="text-xs text-muted-foreground">{t.booking.estimatedTotal}</p>
                 <p className="mt-1 font-semibold text-foreground">${formatPrice(confirmed.total)}</p>
+                {confirmed.surcharge && confirmed.surcharge.amount > 0 && (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {surchargeLabel(confirmed.surcharge, locale)} — ${formatPrice(confirmed.surcharge.amount)}
+                  </p>
+                )}
               </div>
               <div className="rounded-2xl border border-border p-4">
                 {confirmed.deposit > 0 ? (
@@ -678,6 +696,7 @@ export default function Booking() {
                         mode="single"
                         locale={locale === "es" ? es : undefined}
                         selected={date}
+                        defaultMonth={date}
                         onSelect={d => {
                           setDate(d);
                           setTime(null);
@@ -1188,6 +1207,12 @@ export default function Booking() {
                           </span>
                         </div>
                       )}
+                      {surcharge && breakdown.surcharge > 0 && (
+                        <div className="mb-2 flex items-center justify-between gap-3 text-sm" data-testid="surcharge-line">
+                          <span className="text-muted-foreground">{surchargeLabel(surcharge, locale)}</span>
+                          <span className="font-semibold text-foreground">${formatPrice(breakdown.surcharge)}</span>
+                        </div>
+                      )}
                       <div className="flex items-center justify-between">
                         <span className="text-muted-foreground">{t.booking.estimatedTotal}</span>
                         <span className="font-display text-xl font-bold text-foreground">${formatPrice(breakdown.total)}</span>
@@ -1295,6 +1320,12 @@ export default function Booking() {
                     <span className="font-medium">
                       {date.toLocaleDateString(dateLocale, { month: "short", day: "numeric" })} · {time}
                     </span>
+                  </div>
+                )}
+                {surcharge && breakdown.surcharge > 0 && (
+                  <div className="flex justify-between gap-3">
+                    <span className="text-background/60">{surchargeLabel(surcharge, locale)}</span>
+                    <span className="font-medium">${formatPrice(breakdown.surcharge)}</span>
                   </div>
                 )}
                 {extras.length > 0 && (

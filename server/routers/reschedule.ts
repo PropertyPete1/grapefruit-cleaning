@@ -11,6 +11,9 @@ import {
   moveConfirmedBooking,
   notifyEffectiveScheduleMove,
 } from "../rescheduling";
+import { centsToDollars, moneyCents } from "@shared/money";
+import { surchargeOfBooking } from "@shared/surcharge";
+import { changesPrice, parseCounterPricing } from "../surcharge";
 import { publicProcedure, router } from "../_core/trpc";
 
 const tokenSchema = z.string().regex(/^[a-f0-9]{64}$/i);
@@ -21,6 +24,25 @@ async function requireAccess(token: string) {
   const access = await getBookingRescheduleAccess(token);
   if (!access) throw new TRPCError({ code: "NOT_FOUND", message: "This reschedule link is invalid or expired." });
   return access;
+}
+
+/** The new total a counter-offer carries, for the customer to see before accepting. */
+function counterOfferPrice(raw: string | null | undefined) {
+  const change = parseCounterPricing(raw)?.change;
+  if (!changesPrice(change)) return null;
+  const surcharge = surchargeOfBooking(change.patch);
+  return {
+    from: centsToDollars(change.fromTotalCents),
+    to: centsToDollars(change.toTotalCents),
+    surcharge: surcharge
+      ? {
+          percent: surcharge.percent,
+          labelEn: surcharge.labelEn,
+          labelEs: surcharge.labelEs,
+          amount: centsToDollars(surcharge.amountCents),
+        }
+      : null,
+  };
 }
 
 export const rescheduleRouter = router({
@@ -49,6 +71,7 @@ export const rescheduleRouter = router({
             counterDate: request.counterDate,
             counterTime: request.counterTime,
             adminNote: request.adminNote,
+            counterPrice: counterOfferPrice(request.counterPricing),
             createdAt: request.createdAt,
           }
         : null,
@@ -100,7 +123,25 @@ export const rescheduleRouter = router({
       if (request.status !== "countered" || !request.counterDate) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "There is no admin counter to accept." });
       }
+      // The offer was priced against the booking as it stood. If the date or
+      // the total has moved since, that price is no longer the one offered:
+      // refuse it rather than charge a figure nobody agreed.
+      const counterPricing = parseCounterPricing(request.counterPricing);
+      if (
+        counterPricing &&
+        (counterPricing.fromDate !== booking.scheduledDate ||
+          counterPricing.change.fromTotalCents !== moneyCents(booking.totalAmountCents, booking.totalAmount))
+      ) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            booking.locale === "es"
+              ? "Su reserva cambió desde que se hizo esta propuesta. Llámenos y le enviamos una nueva."
+              : "Your booking has changed since this option was offered. Give us a call and we'll send a new one.",
+        });
+      }
       const moved = await moveConfirmedBooking({
+        counterPricing,
         bookingId: booking.id,
         target: { date: request.counterDate, time: request.counterTime },
         actor: { type: "customer", label: customer ? `${customer.firstName} ${customer.lastName}`.trim() : "Customer" },

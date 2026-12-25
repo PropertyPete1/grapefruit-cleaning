@@ -16,6 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useSurchargeDecision } from "./SurchargeDecision";
 
 export interface RescheduleDialogBooking {
   id: number;
@@ -56,6 +57,9 @@ export function RescheduleDialog({ booking, compact = false }: { booking: Resche
     { enabled: open }
   );
 
+  const surcharge = useSurchargeDecision(booking.id, date, open && date !== booking.scheduledDate);
+  const moving = date !== booking.scheduledDate;
+
   const move = trpc.admin.rescheduleBooking.useMutation({
     onSuccess: result => {
       utils.admin.bookings.invalidate();
@@ -69,14 +73,17 @@ export function RescheduleDialog({ booking, compact = false }: { booking: Resche
       );
       setOpen(false);
     },
-    onError: error => toast.error(error.message || "Could not reschedule this booking"),
+    onError: error => {
+      toast.error(error.message || "Could not reschedule this booking");
+      if (moving) surcharge.refetch();
+    },
   });
   const sendLink = trpc.admin.sendRescheduleLink.useMutation({
     onSuccess: result => toast.success(result.emailSent ? "Reschedule link emailed" : "Link created, but the email was not delivered"),
     onError: error => toast.error(error.message || "Could not send the reschedule link"),
   });
 
-  const canSubmit = date && (pendingTime || time) && booking.status === "confirmed" && !move.isPending;
+  const canSubmit = date && (pendingTime || time) && booking.status === "confirmed" && !move.isPending && (!moving || surcharge.ready);
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -89,7 +96,7 @@ export function RescheduleDialog({ booking, compact = false }: { booking: Resche
         <DialogHeader>
           <DialogTitle>Reschedule {booking.reference}</DialogTitle>
           <DialogDescription>
-            The same booking, deposit, invoice, price, add-ons, and cleaner assignment carry over. The old slot is released only when this move succeeds.
+            The same booking, deposit, invoice, add-ons, and cleaner assignment carry over. The price does too, unless a holiday rate applies to one of the dates — you'll see the new total first. The old slot is released only when this move succeeds.
           </DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
@@ -169,13 +176,15 @@ export function RescheduleDialog({ booking, compact = false }: { booking: Resche
             />
           </div>
 
+          {surcharge.panel}
           <Button
             className="w-full rounded-xl"
             disabled={!canSubmit}
-            onClick={() => move.mutate({ id: booking.id, date, time: pendingTime ? null : time, note: note || undefined })}
+            onClick={() => move.mutate({ id: booking.id, date, time: pendingTime ? null : time, note: note || undefined, ...surcharge.decision })}
           >
             {move.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
             {pendingTime ? "Move date — time to follow" : "Confirm new date & time"}
+            {surcharge.buttonSuffix}
           </Button>
           <Button
             type="button"

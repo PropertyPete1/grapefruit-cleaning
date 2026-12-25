@@ -6,6 +6,7 @@ import { useSeo, localBusinessJsonLd } from "@/hooks/useSeo";
 import { useReveal } from "@/hooks/useReveal";
 import { usePricing } from "@/hooks/usePricing";
 import { AnimatedPrice } from "@/components/AnimatedPrice";
+import { SurchargeBanner } from "@/components/SurchargeBanner";
 import {
   startingPriceFor,
   tierRangeLabel,
@@ -68,6 +69,7 @@ export default function Pricing() {
         >
           {RECURRING_UNLOCK_NOTE[locale]}
         </p>
+        <SurchargeBanner note className="mx-auto mt-6 max-w-xl" />
 
         {/* Fixed tier tables */}
         <div className="mx-auto mt-12 max-w-2xl text-center">

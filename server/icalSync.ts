@@ -39,7 +39,7 @@ import { todayInBookingZone } from "@shared/leadTime";
 import { calculateQuote, generateBookingReference } from "@shared/pricing";
 import { slotHour } from "@shared/availability";
 import { holdsCalendarSlot } from "@shared/bookingStatus";
-import type { ConnectedProperty } from "../drizzle/schema";
+import type { Booking, ConnectedProperty } from "../drizzle/schema";
 import * as db from "./db";
 import {
   buildAutoCleanCancelledAlert,
@@ -52,6 +52,8 @@ import {
   sendOwnerAlert,
 } from "./emails";
 import { parseIcalFeed, type IcalReservation } from "./ical";
+import { changesPrice, describeSurchargeChange, resolveSurcharge, surchargeChangeForDate, surchargeColumns } from "./surcharge";
+import { dollarsToCents } from "@shared/money";
 import { loadPricingConfig, loadSchedulingRules, occupiedIntervals, SERVICE_NAMES } from "./routers/booking";
 
 const FEED_TIMEOUT_MS = 10_000;
@@ -310,6 +312,8 @@ async function createAutoBooking(
   reservation: IcalReservation
 ): Promise<"created" | "unplaced"> {
   const pricing = await loadPricingConfig();
+  // A turnover on a holiday costs the holiday rate, like any other cleaning.
+  const surcharge = await resolveSurcharge(reservation.checkoutDate);
   const quote = calculateQuote(
     {
       type: property.serviceType,
@@ -319,8 +323,11 @@ async function createAutoBooking(
       extras: [],
       frequency: "onetime",
     },
-    pricing
+    pricing,
+    null,
+    surcharge
   );
+  const baseAmountCents = dollarsToCents(quote.base);
   const { schedule, lunchBreak, durations } = await loadSchedulingRules();
   const jobHours = durationHoursFor(property.serviceType, property.sqft, durations);
   const rows = await db.getOccupiedBookings(reservation.checkoutDate);
@@ -354,6 +361,10 @@ async function createAutoBooking(
     notes: `Auto-booked from ${property.label} calendar — guest checkout ${reservation.checkoutDate}.`,
     locale: "en" as const,
     totalAmount: quote.total,
+    baseAmountCents,
+    addonsAmountCents: 0,
+    ...surchargeColumns(surcharge, baseAmountCents),
+    surchargeMode: "auto" as const,
     // No deposit, by design: trusted recurring hosts are billed in full by the
     // balance link after each clean.
     depositAmount: 0,
@@ -407,6 +418,29 @@ async function createAutoBooking(
 }
 
 /**
+ * A feed can move a turnover onto a holiday (or off one) with nobody there to
+ * confirm the new price, so the price stays and the owner is told what the
+ * holiday rate would make it. Details → Money applies it in one tap.
+ */
+async function alertUnpricedMove(before: Booking, toDate: string): Promise<void> {
+  try {
+    const { change } = await surchargeChangeForDate(before, toDate);
+    if (!changesPrice(change)) return;
+    await sendOwnerAlert(
+      `${before.reference} moved to a date with a different rate`,
+      [
+        `The Airbnb calendar moved ${before.reference} to ${toDate}. Its price has NOT changed.`,
+        ``,
+        `The rate for the new date would take it ${describeSurchargeChange(change)}.`,
+        `To charge that, open the booking in Admin → Appointments → Details and change the holiday rate under Money.`,
+      ].join("\n")
+    );
+  } catch (error) {
+    console.error("[IcalSync] Holiday rate check failed:", error);
+  }
+}
+
+/**
  * (Re-)place an existing auto booking on a day — the moved-reservation and
  * retry-unplaced paths. `quiet` suppresses the owner alert for the silent
  * hourly retry of an already-alerted booking.
@@ -449,6 +483,7 @@ async function placeBooking(
         note: options.quiet ? `Turnover placed at ${time} on ${date}.` : `Airbnb checkout moved to ${date}.`,
       });
       if (moved.outcome !== "moved") return "unplaced";
+      await alertUnpricedMove(before, date);
       // `quiet` marks the hourly retry of an already-announced turnover. The
       // date-keyed claim inside the notice is what actually prevents a repeat,
       // but the flag carries the intent: a retry landing on the SAME date is
@@ -473,6 +508,7 @@ async function placeBooking(
     note: `Airbnb checkout moved to ${date}; no legal start time is available yet.`,
   });
   if (pending.outcome === "moved") {
+    await alertUnpricedMove(before, date);
     await sendTurnoverScheduledNotice(property, bookingId, date, null, !options.quiet);
     await notifyAssignedCleanerOfIcalMove(pending.before, pending.after, property.label);
   }

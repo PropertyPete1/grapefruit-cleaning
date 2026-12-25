@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { fmtDate } from "./adminShared";
+import { useSurchargeDecision } from "./SurchargeDecision";
 import type { AppRouter } from "../../../../server/routers";
 
 type RequestRow = inferRouterOutputs<AppRouter>["admin"]["rescheduleRequests"][number];
@@ -38,13 +39,18 @@ function CounterDialog({ row, refresh }: { row: RequestRow; refresh: () => void 
     },
     { enabled: open && !pendingTime && /^\d{4}-\d{2}-\d{2}$/.test(date) }
   );
+  const moving = date !== row.booking.scheduledDate;
+  const surcharge = useSurchargeDecision(row.booking.id, date, open && moving);
   const counter = trpc.admin.counterRescheduleRequest.useMutation({
     onSuccess: result => {
       toast.success(result.emailSent ? "Counter emailed to customer" : "Counter saved; email was not delivered");
       setOpen(false);
       refresh();
     },
-    onError: error => toast.error(error.message || "Could not send counter"),
+    onError: error => {
+      toast.error(error.message || "Could not send counter");
+      if (moving) surcharge.refetch();
+    },
   });
 
   return (
@@ -87,19 +93,67 @@ function CounterDialog({ row, refresh }: { row: RequestRow; refresh: () => void 
             <Label>Note (optional)</Label>
             <Textarea value={note} onChange={event => setNote(event.target.value)} maxLength={2000} className="mt-1.5 min-h-24" />
           </div>
+          {surcharge.panel}
           <DialogFooter sticky>
             <Button
               className="w-full"
-              disabled={!date || (!pendingTime && !time) || counter.isPending}
-              onClick={() => counter.mutate({ requestId: row.request.id, date, time: pendingTime ? null : time, note: note || undefined })}
+              disabled={!date || (!pendingTime && !time) || counter.isPending || (moving && !surcharge.ready)}
+              onClick={() => counter.mutate({ requestId: row.request.id, date, time: pendingTime ? null : time, note: note || undefined, ...surcharge.decision })}
             >
               {counter.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-              Send counter
+              Send counter{surcharge.buttonSuffix}
             </Button>
           </DialogFooter>
         </div>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/**
+ * One tap when the price stays put; a dialog with the old and new totals when
+ * the requested date brings a holiday rate or drops one.
+ */
+function ApproveButton({ row, refresh }: { row: RequestRow; refresh: () => void }) {
+  const [open, setOpen] = useState(false);
+  const { proposedDate } = row.request;
+  const moving = proposedDate !== row.booking.scheduledDate;
+  const surcharge = useSurchargeDecision(row.booking.id, proposedDate, moving);
+  const approve = trpc.admin.approveRescheduleRequest.useMutation({
+    onSuccess: () => {
+      toast.success("Request approved; customer and assigned cleaner notified");
+      setOpen(false);
+      refresh();
+    },
+    onError: error => {
+      toast.error(error.message || "Could not approve request");
+      if (moving) surcharge.refetch();
+    },
+  });
+  const submit = () => approve.mutate({ requestId: row.request.id, ...surcharge.decision });
+  const blocked = approve.isPending || (moving && !surcharge.ready);
+
+  return (
+    <>
+      <Button size="sm" disabled={blocked && !open} onClick={() => (surcharge.change ? setOpen(true) : submit())}>
+        Approve
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Approve {row.booking.reference}</DialogTitle>
+            <DialogDescription>
+              Moves to {fmtDate(proposedDate)} at {row.request.proposedTime}. The customer is emailed the new total.
+            </DialogDescription>
+          </DialogHeader>
+          {surcharge.panel}
+          <Button className="w-full" disabled={blocked} onClick={submit}>
+            {approve.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+            Approve{surcharge.buttonSuffix}
+          </Button>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }
 
@@ -113,10 +167,6 @@ export function RescheduleRequestsPanel() {
     utils.staff.schedule.invalidate();
     utils.booking.availability.invalidate();
   };
-  const approve = trpc.admin.approveRescheduleRequest.useMutation({
-    onSuccess: () => { toast.success("Request approved; customer and assigned cleaner notified"); refresh(); },
-    onError: error => toast.error(error.message || "Could not approve request"),
-  });
   const decline = trpc.admin.declineRescheduleRequest.useMutation({
     onSuccess: () => { toast.success("Request declined; customer notified"); refresh(); },
     onError: error => toast.error(error.message || "Could not decline request"),
@@ -153,13 +203,7 @@ export function RescheduleRequestsPanel() {
               </div>
               <div className="flex flex-wrap gap-2">
                 {row.request.status === "pending" && (
-                  <Button
-                    size="sm"
-                    disabled={approve.isPending}
-                    onClick={() => approve.mutate({ requestId: row.request.id })}
-                  >
-                    Approve
-                  </Button>
+                  <ApproveButton row={row} refresh={refresh} />
                 )}
                 <CounterDialog row={row} refresh={refresh} />
                 <Button

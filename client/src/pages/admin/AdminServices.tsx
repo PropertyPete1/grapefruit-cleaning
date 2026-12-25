@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { trpc } from "@/lib/trpc";
+import { SurgePricingSection } from "./SurgePricingSection";
 import {
   DEFAULT_PRICING,
   MAX_TIERS_PER_SERVICE,
@@ -1022,6 +1023,7 @@ export default function AdminServices() {
         </div>
       </div>
 
+      <SurgePricingSection />
       <JobDurationsSection />
       <div className="mt-8">
         <BookingHoursSection />

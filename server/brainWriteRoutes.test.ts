@@ -589,6 +589,7 @@ describe("POST /api/brain/bookings", () => {
         customerName: "Rosa",
         customerEmail: "rosa@example.com",
         basePrice: 180,
+        surcharge: null,
         deposit: 45,
         payUrl: ADMIN_RESULT.payUrl,
         expiresOn: "2026-09-01",

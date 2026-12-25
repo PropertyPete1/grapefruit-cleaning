@@ -183,6 +183,23 @@ export const bookings = mysqlTable("bookings", {
   customPriceReason: varchar("customPriceReason", { length: 500 }),
   customPriceByUserId: int("customPriceByUserId"),
   customPriceAt: timestamp("customPriceAt"),
+  /**
+   * The holiday / surge surcharge this booking was priced with, pinned when it
+   * was priced so later edits to the range never move it: the percent, the
+   * amount it added to the base, and the wording the customer saw. All NULL
+   * when no range covered the date.
+   */
+  surchargePercent: int("surchargePercent"),
+  surchargeAmountCents: int("surchargeAmountCents"),
+  surchargeName: varchar("surchargeName", { length: 120 }),
+  surchargeLabelEn: varchar("surchargeLabelEn", { length: 120 }),
+  surchargeLabelEs: varchar("surchargeLabelEs", { length: 120 }),
+  /**
+   * "auto" follows the ranges for its date; "waived" means an admin took the
+   * surcharge off this booking and a new date must not bring it back. NULL is
+   * a booking made before surge pricing existed: never repriced on its own.
+   */
+  surchargeMode: mysqlEnum("surchargeMode", ["auto", "waived"]),
   stripeSessionId: varchar("stripeSessionId", { length: 255 }),
   stripePaymentIntentId: varchar("stripePaymentIntentId", { length: 255 }),
   /**
@@ -399,6 +416,12 @@ export const bookingRescheduleRequests = mysqlTable("booking_reschedule_requests
   customerNote: text("customerNote"),
   counterDate: varchar("counterDate", { length: 10 }),
   counterTime: varchar("counterTime", { length: 5 }),
+  /**
+   * The price change the admin confirmed when countering onto (or off) a surge
+   * date, as JSON. The customer is shown that total and it is what acceptance
+   * applies. NULL when the counter leaves the price alone.
+   */
+  counterPricing: text("counterPricing"),
   adminNote: text("adminNote"),
   locale: mysqlEnum("locale", ["en", "es"]).default("en").notNull(),
   resolvedByUserId: int("resolvedByUserId"),

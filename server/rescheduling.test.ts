@@ -45,6 +45,8 @@ vi.mock("./db", () => ({
   createBookingScheduleEvent: (...args: unknown[]) => mockCreateEvent(...args),
   getCustomerById: (...args: unknown[]) => mockGetCustomer(...args),
   getEmployeeById: (...args: unknown[]) => mockGetEmployee(...args),
+  // No surge ranges saved: every move here keeps its price.
+  getSetting: async () => null,
 }));
 
 vi.mock("./adminBooking", () => ({

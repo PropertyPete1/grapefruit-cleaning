@@ -84,6 +84,19 @@ import { loadAddonCatalog } from "../addonCatalog";
 import { centsToDollars, dollarsToCents, exactDollars, moneyCents } from "@shared/money";
 import { OFFLINE_PAYMENT_METHODS } from "@shared/payments";
 import { mintBookingRescheduleUrl } from "../rescheduleAccess";
+import { surchargeLabel, validateSurchargeRules, SURCHARGE_SETTING_KEY } from "@shared/surcharge";
+import {
+  assertNotInvoiced,
+  assertPriceConfirmed,
+  changesPrice,
+  changeSurcharge,
+  createdSurchargeLine,
+  loadSurchargeRules,
+  resolveSurcharge,
+  surchargeChangeForDate,
+  surchargeEmailLine,
+  type SurchargeChange,
+} from "../surcharge";
 import {
   approveRescheduleRequest as approveRescheduleRequestService,
   counterRescheduleRequest as counterRescheduleRequestService,
@@ -238,6 +251,34 @@ function customPriceSummary(
     setBy: user?.name?.trim() || user?.email || null,
     setAt: row.customPriceAt,
   };
+}
+
+/** The holiday-rate fields every admin action that moves a booking accepts. */
+const surchargeDecisionInput = {
+  /** The checkbox: whether the new date's holiday rate applies. */
+  applySurcharge: z.boolean().optional(),
+  /** The new total the dialog showed, in cents. Required whenever the price moves. */
+  confirmedTotalCents: z.number().int().positive().optional(),
+};
+
+/** Old against new, for the dialogs. Null when the price stays put. */
+function priceChangeView(change: SurchargeChange | null) {
+  if (!changesPrice(change)) return null;
+  return {
+    from: centsToDollars(change.fromTotalCents),
+    to: centsToDollars(change.toTotalCents),
+    toTotalCents: change.toTotalCents,
+    fromLabel: change.fromLabel,
+    toLabel: change.toLabel,
+    fromSurcharge: centsToDollars(change.fromSurchargeCents),
+    toSurcharge: centsToDollars(change.toSurchargeCents),
+  };
+}
+
+function assertValidSurgePricing(raw: string) {
+  const result = validateSurchargeRules(raw);
+  if (!result.ok) throw new TRPCError({ code: "BAD_REQUEST", message: result.errors.join(" · ") });
+  return result.rules;
 }
 
 export const adminRouter = router({
@@ -462,6 +503,8 @@ export const adminRouter = router({
           locale: z.enum(["en", "es"]).default("en"),
           couponCode: z.string().max(40).optional(),
           overrideNotice: z.boolean().optional(),
+          /** Unchecked, this booking never carries a holiday rate. On by default. */
+          applySurcharge: z.boolean().default(true),
           /**
            * The price the owner agreed with the customer for the booked
            * service, replacing the catalog figure — the deposit, the balance
@@ -522,6 +565,7 @@ export const adminRouter = router({
                 zip: input.zip,
               }) || undefined,
             basePrice: result.basePrice,
+            surcharge: createdSurchargeLine(result.surcharge, input.locale),
             deposit: result.depositEstimate,
             payUrl: result.payUrl,
             expiresOn: result.expiresAt.toISOString().slice(0, 10),
@@ -545,6 +589,7 @@ export const adminRouter = router({
         customerWillChoose: result.customerWillChoose,
         grandfathered: result.grandfathered,
         customPrice: result.customPrice,
+        surcharge: createdSurchargeLine(result.surcharge, "en"),
         emailSent,
       };
     }),
@@ -611,6 +656,7 @@ export const adminRouter = router({
           customerEmail: customer.email ?? "",
           address: composeAddress(booking) || undefined,
           basePrice: priced ? exactDollars(booking.totalAmountCents, booking.totalAmount) : null,
+          surcharge: surchargeEmailLine(booking, locale),
           deposit: priced ? exactDollars(booking.depositAmountCents, booking.depositAmount) : null,
           payUrl,
           expiresOn: expiresAt.toISOString().slice(0, 10),
@@ -791,11 +837,14 @@ export const adminRouter = router({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         time: z.string().regex(/^\d{2}:\d{2}$/).nullable(),
         note: z.string().trim().max(2000).optional(),
+        ...surchargeDecisionInput,
       })
     )
     .mutation(async ({ ctx, input }) => {
       const moved = await moveConfirmedBooking({
         bookingId: input.id,
+        applySurcharge: input.applySurcharge,
+        confirmedTotalCents: input.confirmedTotalCents,
         target: { date: input.date, time: input.time },
         actor: { type: "admin", userId: ctx.user.id, label: ctx.user.name || ctx.user.email || "Admin" },
         note: input.note,
@@ -858,6 +907,7 @@ export const adminRouter = router({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
         time: z.string().regex(/^\d{2}:\d{2}$/).nullable().optional(),
         note: z.string().trim().max(2000).optional(),
+        ...surchargeDecisionInput,
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -870,6 +920,8 @@ export const adminRouter = router({
         requestId: input.requestId,
         actor: { type: "admin", userId: ctx.user.id, label: ctx.user.name || ctx.user.email || "Admin" },
         note: input.note,
+        applySurcharge: input.applySurcharge,
+        confirmedTotalCents: input.confirmedTotalCents,
         target,
       });
       const delivery = await notifyEffectiveScheduleMove({ before: moved.before, after: moved.after, note: input.note });
@@ -883,6 +935,7 @@ export const adminRouter = router({
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         time: z.string().regex(/^\d{2}:\d{2}$/).nullable(),
         note: z.string().trim().max(2000).optional(),
+        ...surchargeDecisionInput,
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -891,6 +944,8 @@ export const adminRouter = router({
         actor: { type: "admin", userId: ctx.user.id, label: ctx.user.name || ctx.user.email || "Admin" },
         target: { date: input.date, time: input.time },
         note: input.note,
+        applySurcharge: input.applySurcharge,
+        confirmedTotalCents: input.confirmedTotalCents,
       });
       const customer = await db.getCustomerById(result.booking.customerId);
       if (!customer) throw new TRPCError({ code: "NOT_FOUND", message: "Customer not found" });
@@ -911,6 +966,13 @@ export const adminRouter = router({
         toDate: input.date,
         toTime: input.time,
         note: input.note,
+        priceChange: changesPrice(result.change)
+          ? {
+              from: centsToDollars(result.change.fromTotalCents),
+              to: centsToDollars(result.change.toTotalCents),
+              surcharge: surchargeEmailLine(result.change.patch, locale),
+            }
+          : null,
         rescheduleUrl: access.url,
       });
       return { success: true as const, emailSent };
@@ -1105,6 +1167,7 @@ export const adminRouter = router({
         id: z.number().int(),
         date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
         time: z.string().regex(/^\d{2}:\d{2}$/),
+        ...surchargeDecisionInput,
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -1121,6 +1184,8 @@ export const adminRouter = router({
       }
       const moved = await moveConfirmedBooking({
         bookingId: booking.id,
+        applySurcharge: input.applySurcharge,
+        confirmedTotalCents: input.confirmedTotalCents,
         target: { date: input.date, time: input.time },
         actor: { type: "admin", userId: ctx.user.id, label: ctx.user.name || ctx.user.email || "Admin" },
         note: "Manual placement of an Airbnb turnover.",
@@ -1265,6 +1330,10 @@ export const adminRouter = router({
         discountAppliedCents: money.discountAppliedCents,
         discountApplied: centsToDollars(money.discountAppliedCents),
         ...grandfatheredColumns(lock),
+        // The holiday rate this booking already carries stays on it, worked
+        // out on the new base.
+        baseAmountCents: money.baseCents,
+        ...(booking.surchargePercent ? { surchargeAmountCents: money.surchargeCents } : {}),
         // Changing the rate is the later decision: a price the owner typed by
         // hand on the booking gives way to it, whichever way it went.
         customPriceCents: null,
@@ -1279,6 +1348,77 @@ export const adminRouter = router({
         depositKept: money.depositKept,
         grandfathered: lock ? { customerName: lock.customerName, basePrice: centsToDollars(lock.basePriceCents) } : null,
       };
+    }),
+
+  // ---------- Holiday / surge pricing ----------
+  /** The ranges as saved, ended and switched-off ones included. */
+  surgePricing: adminProcedure.query(() => loadSurchargeRules()),
+
+  saveSurgePricing: adminProcedure
+    .input(z.object({ rules: z.string().min(2).max(10000) }))
+    .mutation(async ({ input }) => {
+      const rules = assertValidSurgePricing(input.rules);
+      await db.setSetting(SURCHARGE_SETTING_KEY, JSON.stringify(rules));
+      return { success: true as const };
+    }),
+
+  /**
+   * What the holiday rate does to a booking before anyone commits to it: its
+   * total now against its total on `date` (a move), or on its own date with
+   * the rate switched on or off (no `date`).
+   */
+  surchargePreview: adminProcedure
+    .input(
+      z.object({
+        bookingId: z.number().int().positive(),
+        date: z
+          .string()
+          .regex(/^\d{4}-\d{2}-\d{2}$/)
+          .optional(),
+        applySurcharge: z.boolean().optional(),
+      })
+    )
+    .query(async ({ input }) => {
+      const booking = await db.getBookingById(input.bookingId);
+      if (!booking) throw new TRPCError({ code: "NOT_FOUND", message: "Booking not found" });
+      if (input.date) {
+        const { change, available, applied } = await surchargeChangeForDate(booking, input.date, input.applySurcharge);
+        return { change: priceChangeView(change), rate: available ? surchargeLabel(available, "en") : null, applied };
+      }
+      const available = await resolveSurcharge(booking.scheduledDate);
+      const applied = input.applySurcharge ?? booking.surchargeMode !== "waived";
+      const change = await changeSurcharge(booking, applied ? available : null, applied ? "auto" : "waived");
+      return { change: priceChangeView(change), rate: available ? surchargeLabel(available, "en") : null, applied };
+    }),
+
+  /**
+   * Takes the holiday rate off one booking, or puts it (back) on, with the new
+   * total confirmed. Waived, the booking never picks one up again by itself.
+   */
+  setBookingSurcharge: adminProcedure
+    .input(
+      z.object({
+        bookingId: z.number().int().positive(),
+        apply: z.boolean(),
+        confirmedTotalCents: z.number().int().positive().optional(),
+      })
+    )
+    .mutation(async ({ input }) => {
+      const booking = await db.getBookingById(input.bookingId);
+      if (!booking) throw new TRPCError({ code: "NOT_FOUND", message: "Booking not found" });
+      if (!REPRICEABLE_STATUSES.has(booking.status)) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `This booking is ${booking.status.replace(/_/g, " ")} — its price can't change any more. Adjust the invoice instead.`,
+        });
+      }
+      const next = input.apply ? await resolveSurcharge(booking.scheduledDate) : null;
+      const change = await changeSurcharge(booking, next, input.apply ? "auto" : "waived");
+      if (!change) return { success: true as const, change: null };
+      if (changesPrice(change)) await assertNotInvoiced(booking);
+      assertPriceConfirmed(change, input.confirmedTotalCents);
+      await db.updateBooking(booking.id, change.patch);
+      return { success: true as const, change: priceChangeView(change) };
     }),
 
   // ---------- Contact messages ----------
@@ -1909,6 +2049,9 @@ export const adminRouter = router({
       if (input.key === REVIEW_URL_SETTING_KEY) {
         const problem = reviewUrlProblem(input.value);
         if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+      }
+      if (input.key === SURCHARGE_SETTING_KEY) {
+        assertValidSurgePricing(input.value);
       }
       await db.setSetting(input.key, input.value);
       return { success: true } as const;

@@ -23,6 +23,8 @@ import { CLEANING_TYPES, FREQUENCIES } from "@shared/pricing";
 import { MAX_HOME_SQFT, MIN_HOME_SQFT } from "@shared/property";
 import { todayInBookingZone } from "@shared/leadTime";
 import { trpc } from "@/lib/trpc";
+import { surchargeLabel } from "@shared/surcharge";
+import { useSurcharge, useSurchargeRules } from "@/hooks/useSurcharge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -40,6 +42,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { SERVICE_LABELS } from "./adminShared";
 
 type Result = {
+  /** The holiday rate on the held date, already inside basePrice. */
+  surcharge: { label: string; amount: number } | null;
   reference: string;
   payUrl: string;
   basePrice: number | null;
@@ -166,6 +170,9 @@ export function NewBookingDialog({ initialDate, open: controlledOpen, onOpenChan
   const [date, setDate] = useState(initialDate ?? "");
   const [time, setTime] = useState("");
   const [overrideNotice, setOverrideNotice] = useState(false);
+  const [applySurcharge, setApplySurcharge] = useState(true);
+  const dateSurcharge = useSurcharge(date);
+  const surchargesAhead = useSurchargeRules().length > 0;
   const [notes, setNotes] = useState("");
   const [couponCode, setCouponCode] = useState("");
   const [sendEmail, setSendEmail] = useState(true);
@@ -281,6 +288,7 @@ export function NewBookingDialog({ initialDate, open: controlledOpen, onOpenChan
     setDate(initialDate ?? "");
     setTime("");
     setOverrideNotice(false);
+    setApplySurcharge(true);
     setNotes("");
     setCouponCode("");
     setCustomPriceOn(false);
@@ -369,6 +377,11 @@ export function NewBookingDialog({ initialDate, open: controlledOpen, onOpenChan
                 <p className="mt-1 text-xs font-semibold text-emerald-900">
                   Grandfathered price: ${result.grandfathered.basePrice.toFixed(2)} per cleaning — {result.grandfathered.customerName}'s
                   locked rate, not the catalog.
+                </p>
+              )}
+              {result.surcharge && (
+                <p className="mt-1 text-xs font-semibold text-emerald-900">
+                  {result.surcharge.label} — {usd(result.surcharge.amount)}, included in the price above.
                 </p>
               )}
               {result.customPrice && (
@@ -797,6 +810,25 @@ export function NewBookingDialog({ initialDate, open: controlledOpen, onOpenChan
                   </span>
                 </label>
               )}
+              {(dateSurcharge || (!date && surchargesAhead)) && (
+                <label className="flex items-start gap-2.5 rounded-xl border border-border px-4 py-3">
+                  <Checkbox
+                    checked={applySurcharge}
+                    onCheckedChange={v => setApplySurcharge(v === true)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <span className="block text-sm font-semibold text-foreground">
+                      {dateSurcharge ? `Apply ${surchargeLabel(dateSurcharge, "en")}` : "Apply holiday rates"}
+                    </span>
+                    <span className="mt-0.5 block text-xs text-muted-foreground">
+                      {dateSurcharge
+                        ? "Added on top of the base price for this date, grandfathered and custom prices included. Extras aren't affected."
+                        : "If they pick a date with a holiday rate on the link, it's added to the base price. Uncheck to keep it off this booking."}
+                    </span>
+                  </span>
+                </label>
+              )}
             </KnowSection>
 
             <KnowSection
@@ -875,6 +907,7 @@ export function NewBookingDialog({ initialDate, open: controlledOpen, onOpenChan
                     notes: notes.trim() || undefined,
                     couponCode: couponCode.trim() || undefined,
                     overrideNotice,
+                    applySurcharge,
                     customPrice:
                       customPriceOn && serviceType
                         ? { amount: Number(customPrice), reason: customPriceReason.trim() }

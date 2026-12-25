@@ -121,6 +121,8 @@ describe("public customer reschedule router", () => {
   it("accepts only a counter belonging to the token booking, then moves atomically", async () => {
     const result = await caller().acceptCounter({ token: TOKEN, requestId: 12 });
     expect(mockMove).toHaveBeenCalledWith({
+      // Null: the counter carried no price change, so the price stays put.
+      counterPricing: null,
       bookingId: 41,
       target: { date: "2026-09-05", time: "15:00" },
       actor: { type: "customer", label: "Ana Lopez" },

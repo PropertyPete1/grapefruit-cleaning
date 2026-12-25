@@ -358,7 +358,15 @@ export const en = {
     garage: "Garage sweep",
     organization: "Home organization",
   },
+  surcharge: {
+    bannerTitle: "Holiday rates apply {dates}",
+    bannerNote: "Based on the date of your cleaning. The prices listed here don't change, and extras aren't affected.",
+    slotNotice: "{label} applies on this date. It is added to the base price once you choose a time.",
+  },
   quote: {
+    serviceDate: "Date of your cleaning (optional)",
+    serviceDateHint: "Prices depend on the day of the cleaning. Choose a date to see the exact price for it.",
+    serviceDatePast: "That date has passed. Choose today or later.",
     title: "Your instant quote",
     subtitle: "Answer a few quick questions — your estimate updates in real time.",
     estimateLabel: "Estimated price",

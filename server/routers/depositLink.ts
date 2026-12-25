@@ -45,6 +45,8 @@ import { grandfatheredColumns, lockForBooking } from "../priceLock";
 import { lookupPropertySqft } from "../property";
 import { publicOrigin } from "../publicOrigin";
 import { getStripe } from "../stripe";
+import { surchargeOfBooking, type SurchargeSnapshotRow } from "@shared/surcharge";
+import { resolveSurcharge, surchargeColumns } from "../surcharge";
 import { publicProcedure, router } from "../_core/trpc";
 import { finalizeBooking, loadPricingConfig, loadSchedulingRules, occupiedIntervals, SERVICE_NAMES } from "./booking";
 import { bookingAddonSnapshots, loadAddonCatalog, resolveSelectedAddons } from "../addonCatalog";
@@ -143,7 +145,7 @@ async function priceWithExtras(
     bathrooms: number;
     sqft: number | null;
     couponCode: string | null;
-  },
+  } & SurchargeSnapshotRow,
   extras: readonly string[]
 ) {
   const pricing = await loadPricingConfig();
@@ -152,11 +154,18 @@ async function priceWithExtras(
   // grandfathered rate for this service when they have one — read live, so a
   // service picked on the link prices at it too.
   const lock = await lockForBooking(booking, booking.serviceType);
+  // The holiday rate comes from the booking's own snapshot, taken when its date
+  // was set — never from the live ranges, so an edited range cannot move the
+  // price of a link already in the customer's hands.
+  const surcharge = surchargeOfBooking(booking);
   if (booking.serviceType == null || booking.sqft == null) {
     return {
       pricing,
       catalog,
       lock,
+      surcharge,
+      baseCents: null,
+      addonsCents: null,
       selectedCatalog: null,
       breakdown: null,
       total: null,
@@ -179,7 +188,8 @@ async function priceWithExtras(
       },
       selectedCatalog.subtotalCents,
       pricing,
-      lock
+      lock,
+      surcharge
     );
     const coupon = await usableCoupon(booking.couponCode);
     let discountAppliedCents = 0;
@@ -192,6 +202,9 @@ async function priceWithExtras(
       pricing,
       catalog,
       lock,
+      surcharge,
+      baseCents: breakdown.baseCents,
+      addonsCents: breakdown.extrasTotalCents,
       selectedCatalog,
       breakdown,
       total: centsToDollars(totalCents),
@@ -216,7 +229,8 @@ async function priceWithExtras(
     booking.sqft,
     pricing,
     extras as ExtraId[],
-    lock
+    lock,
+    surcharge
   );
   const coupon = await applyCoupon(breakdown.total, booking.couponCode);
   const totalCents = dollarsToCents(coupon.total);
@@ -225,6 +239,9 @@ async function priceWithExtras(
     pricing,
     catalog,
     lock,
+    surcharge,
+    baseCents: dollarsToCents(breakdown.base),
+    addonsCents: dollarsToCents(breakdown.extrasTotal),
     selectedCatalog: null,
     breakdown,
     total: coupon.total,
@@ -233,6 +250,15 @@ async function priceWithExtras(
     discountAppliedCents: dollarsToCents(coupon.discountApplied),
     deposit: legacyDeposit,
     depositCents: dollarsToCents(legacyDeposit),
+  };
+}
+
+/** The parts behind a total — base, extras, holiday rate — recorded with it on every write. */
+function pricePartColumns(money: Pick<Awaited<ReturnType<typeof priceWithExtras>>, "baseCents" | "addonsCents" | "surcharge">) {
+  return {
+    baseAmountCents: money.baseCents,
+    addonsAmountCents: money.addonsCents,
+    ...surchargeColumns(money.surcharge, money.baseCents),
   };
 }
 
@@ -247,7 +273,7 @@ async function storeTotals(
     discountApplied: number;
     discountAppliedCents: number;
     lock: Awaited<ReturnType<typeof lockForBooking>>;
-  }
+  } & Parameters<typeof pricePartColumns>[0]
 ) {
   if (money.total == null || money.totalCents == null || money.deposit == null || money.depositCents == null) return;
   await db.updateBooking(bookingId, {
@@ -258,6 +284,7 @@ async function storeTotals(
     discountApplied: money.discountApplied,
     discountAppliedCents: money.discountAppliedCents,
     ...grandfatheredColumns(money.lock),
+    ...pricePartColumns(money),
   });
 }
 
@@ -361,6 +388,15 @@ export const depositLinkRouter = router({
           priceLock: money.lock
             ? { basePriceCents: money.lock.basePriceCents, serviceType: money.lock.serviceType, source: money.lock.source }
             : null,
+          /**
+           * The holiday rate this booking's date brought, once a date is set.
+           * `surchargeAllowed` is false when no date can bring one: the owner
+           * waived it, or the link was sent before surge pricing existed.
+           */
+          surcharge: money.surcharge
+            ? { percent: money.surcharge.percent, labelEn: money.surcharge.labelEn, labelEs: money.surcharge.labelEs }
+            : null,
+          surchargeAllowed: booking.surchargeMode === "auto",
           basePrice: money.breakdown?.base ?? null,
           total: money.total,
           deposit: money.deposit,
@@ -511,6 +547,8 @@ export const depositLinkRouter = router({
             // the slot and re-ask the time question with the new duration.
             patch.scheduledDate = null;
             patch.scheduledTime = null;
+            // The holiday rate belonged to that date and leaves with it.
+            Object.assign(patch, surchargeColumns(null, null));
             slotCleared = true;
           }
         }
@@ -599,6 +637,16 @@ export const depositLinkRouter = router({
       );
       if (!bookable) throw slotTaken();
 
+      // A date the customer has just chosen brings its holiday rate, or drops
+      // the one their last date had. The same date keeps the rate it was
+      // quoted at. A waived booking never gains one, and nor does a link sent
+      // before surge pricing existed: its price was promised without it.
+      const dateChanged = input.date !== booking.scheduledDate;
+      const surchargePatch =
+        booking.surchargeMode === "auto" && dateChanged
+          ? surchargeColumns(await resolveSurcharge(input.date), null)
+          : null;
+
       const now = new Date();
       const window = adminHoldMinutes(await db.getSetting(ADMIN_HOLD_SETTING_KEY));
       const createdAt = booking.createdAt ? new Date(booking.createdAt).getTime() : now.getTime();
@@ -613,6 +661,7 @@ export const depositLinkRouter = router({
           scheduledDate: input.date,
           scheduledTime: input.time,
           estimatedHours,
+          ...(surchargePatch ?? {}),
           holdMinutes,
           payTokenExpiresAt: currentEnd && currentEnd > linkEnd ? currentEnd : linkEnd,
         });
@@ -621,6 +670,11 @@ export const depositLinkRouter = router({
         // unique index exists to stop.
         if (db.isSlotTakenError(error)) throw slotTaken();
         throw error;
+      }
+
+      if (surchargePatch) {
+        const updated = await db.getBookingById(booking.id);
+        await storeTotals(booking.id, await priceWithExtras(updated, JSON.parse(updated.extras ?? "[]")));
       }
 
       return { claimed: true as const, date: input.date, time: input.time };
@@ -684,6 +738,7 @@ export const depositLinkRouter = router({
         discountApplied: money.discountApplied,
         discountAppliedCents: money.discountAppliedCents,
         ...grandfatheredColumns(money.lock),
+        ...pricePartColumns(money),
         estimatedHours,
         ...(input.notes !== undefined ? { notes: mergeCustomerNotes(booking.notes, input.notes) } : {}),
       };
@@ -811,6 +866,7 @@ export const depositLinkRouter = router({
         discountApplied: money.discountApplied,
         discountAppliedCents: money.discountAppliedCents,
         ...grandfatheredColumns(money.lock),
+        ...pricePartColumns(money),
         estimatedHours,
         ...(input.notes !== undefined ? { notes: mergeCustomerNotes(booking.notes, input.notes) } : {}),
       };
@@ -888,6 +944,7 @@ export const depositLinkRouter = router({
         discountApplied: money.discountApplied,
         discountAppliedCents: money.discountAppliedCents,
         ...grandfatheredColumns(money.lock),
+        ...pricePartColumns(money),
         estimatedHours,
         paymentPreference: "cash" as const,
         cashChosenAt: new Date(),

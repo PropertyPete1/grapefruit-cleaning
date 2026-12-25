@@ -905,3 +905,28 @@ size are known. `fmtMoney` now shows two decimals whenever an amount has cents.
 Known and unchanged: email bodies still format money with the whole-dollar
 `fmtUsd` ("$390 USD" for $389.50) — pre-existing across every email template;
 stored and charged amounts keep their cents.
+
+## Holiday / surge pricing — December 24, 2026
+Date ranges that raise the BASE price by a percent, by the day of the cleaning (never the day of booking). The owner
+edits them in Admin → Services & Pricing → Surge pricing. Rules and arithmetic: `shared/surcharge.ts`; repricing an
+existing booking: `server/surcharge.ts`.
+
+- **Storage.** One JSON setting, `surge_pricing`, seeded by migration 0037 with `INSERT IGNORE` (it never overwrites).
+  One rule can hold several date spans, which is how the +50% covers Dec 24–25 and Dec 31–Jan 1. Overlaps never add
+  up: the highest percent wins. A span that has ended is inactive by the calendar alone; there is no job to run. A
+  value that does not parse means no surcharge, never a broken quote.
+- **Order of the money.** base + surcharge on the base + add-ons, then the recurring discount, then the coupon, then
+  the deposit. `base` in a breakdown is always the pre-surcharge figure. Locked and custom prices are surcharged too.
+- **Snapshot.** Percent, amount and both labels are pinned on the booking (`surcharge*` columns). `surchargeMode` is
+  `auto`, `waived` (an admin took it off; a new date never brings it back) or NULL (made before this shipped).
+- **Existing bookings are never repriced on their own.** Migration 0037 backfills nothing. A deposit link sent before
+  the deploy keeps its price whatever date the customer picks, because its mode is NULL.
+- **Moving a booking** to a date with another rate changes the price only with `confirmedTotalCents` equal to the new
+  total; without it the server refuses and names both figures. The stored total moves by the difference the surcharge
+  makes, not by a fresh quote, so today's catalog never leaks into an agreed price. Deposits already paid stay; the
+  balance takes the difference. A booking with a balance invoice is refused.
+- **Counter-offers** store the confirmed price on the request (`counterPricing`); the customer sees it before accepting.
+- **Brain API** reschedule answers 409 with old and new totals until the call is repeated with `confirmNewTotal`.
+- **Airbnb calendar moves** have nobody to confirm a price: the cleaning moves, the price stays, the owner is alerted.
+- The surcharge on invoices, receipts and the Stripe description is a line that explains the total, not a stored line
+  item: the balance is net of the deposit, so the parts would not add up to it.

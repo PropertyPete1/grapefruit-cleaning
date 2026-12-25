@@ -31,6 +31,7 @@
 import { z } from "zod";
 import { centsToDollars, depositCents, dollarsToCents } from "./money";
 import type { PriceLock } from "./priceLock";
+import { surchargeCentsOn } from "./surcharge";
 
 /** Every service that can be booked, in the order they are offered. */
 export const CLEANING_TYPES = [
@@ -559,7 +560,12 @@ export function getTier(
 }
 
 export interface QuoteBreakdown {
+  /** The service price before any surcharge — the listed (or locked) figure. */
   base: number;
+  /** Holiday / surge amount on the base, by the date of the cleaning. 0 when none applies. */
+  surcharge: number;
+  /** The percent behind `surcharge`; 0 when none applies. */
+  surchargePercent: number;
   rooms: number;
   sqftCharge: number;
   extrasTotal: number;
@@ -577,6 +583,7 @@ export interface QuoteBreakdown {
 
 export interface CatalogQuoteBreakdown extends QuoteBreakdown {
   baseCents: number;
+  surchargeCents: number;
   extrasTotalCents: number;
   subtotalCents: number;
   discountCents: number;
@@ -593,7 +600,8 @@ export function calculateCatalogQuote(
   input: Omit<QuoteInput, "extras">,
   extrasTotalCents: number,
   config: PricingConfig = DEFAULT_PRICING,
-  lock: PriceLock | { basePriceCents: number; serviceType?: CleaningType } | null = null
+  lock: PriceLock | { basePriceCents: number; serviceType?: CleaningType } | null = null,
+  surcharge: { percent: number } | null = null
 ): CatalogQuoteBreakdown {
   if (!Number.isInteger(extrasTotalCents) || extrasTotalCents < 0) {
     throw new Error("Add-on subtotal must be a non-negative integer number of cents");
@@ -601,7 +609,10 @@ export function calculateCatalogQuote(
   const locked = lockApplies(lock, input.type);
   const baseQuote = calculateQuote({ ...input, extras: [], frequency: "onetime" }, config, lock);
   const baseCents = locked ? lock.basePriceCents : dollarsToCents(baseQuote.base);
-  const subtotalCents = baseCents + extrasTotalCents;
+  // On the base only, locked rates included; add-ons never carry it, and the
+  // recurring discount below applies to the surcharged subtotal.
+  const surchargeCents = surchargeCentsOn(baseCents, surcharge?.percent);
+  const subtotalCents = baseCents + surchargeCents + extrasTotalCents;
   // A grandfathered rate is the customer's whole per-visit price: recurring
   // discounts are already in it and never stack on top.
   const discountRate = locked ? 0 : (config.frequencyDiscounts[input.frequency] ?? 0);
@@ -610,6 +621,8 @@ export function calculateCatalogQuote(
   const exactDepositCents = depositCents(totalCents, depositRateFor(input.type, config));
   return {
     base: centsToDollars(baseCents),
+    surcharge: centsToDollars(surchargeCents),
+    surchargePercent: surcharge?.percent ?? 0,
     rooms: 0,
     sqftCharge: 0,
     extrasTotal: centsToDollars(extrasTotalCents),
@@ -621,6 +634,7 @@ export function calculateCatalogQuote(
     customQuote: baseQuote.customQuote,
     grandfathered: locked,
     baseCents,
+    surchargeCents,
     extrasTotalCents,
     subtotalCents,
     discountCents,
@@ -651,11 +665,16 @@ function lockApplies(
  * no "starting at", no custom quote — extras and coupons still add on top, and
  * the recurring discount does not stack. Without one, or for another service,
  * the catalog prices as always.
+ *
+ * With a `surcharge` (the holiday rate for the date of the cleaning) its
+ * percentage is added on top of the base — catalog or locked alike — before
+ * the recurring discount, and never on the extras.
  */
 export function calculateQuote(
   input: QuoteInput,
   config: PricingConfig = DEFAULT_PRICING,
-  lock: PriceLock | { basePriceCents: number; serviceType?: CleaningType } | null = null
+  lock: PriceLock | { basePriceCents: number; serviceType?: CleaningType } | null = null,
+  surcharge: { percent: number } | null = null
 ): QuoteBreakdown {
   const sqft = Math.max(200, Math.min(20000, input.sqft));
   const tier = getTier(input.type, sqft, config);
@@ -690,7 +709,8 @@ export function calculateQuote(
   const rooms = 0;
   const sqftCharge = 0;
   const extrasTotal = input.extras.reduce((sum, id) => sum + (config.extras[id] ?? 0), 0);
-  const subtotal = round2(base + extrasTotal);
+  const surchargeAmount = centsToDollars(surchargeCentsOn(dollarsToCents(base), surcharge?.percent));
+  const subtotal = round2(base + surchargeAmount + extrasTotal);
   const discountRate = locked ? 0 : (config.frequencyDiscounts[input.frequency] ?? 0);
   const discount = round2(subtotal * discountRate);
   const total = round2(subtotal - discount);
@@ -698,6 +718,8 @@ export function calculateQuote(
   const deposit = round2(total * depositRateFor(input.type, config));
   return {
     base,
+    surcharge: surchargeAmount,
+    surchargePercent: surcharge?.percent ?? 0,
     rooms,
     sqftCharge,
     extrasTotal,

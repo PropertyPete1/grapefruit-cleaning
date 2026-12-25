@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useSurchargeDecision } from "./SurchargeDecision";
 
 export function SetTimeDialog({
   bookingId,
@@ -50,6 +51,9 @@ export function SetTimeDialog({
     { enabled: open && /^\d{4}-\d{2}-\d{2}$/.test(date) }
   );
 
+  const moving = date !== (currentDate ?? "");
+  const surcharge = useSurchargeDecision(bookingId, date, open && moving);
+
   const schedule = trpc.admin.scheduleBooking.useMutation({
     onSuccess: () => {
       utils.admin.bookings.invalidate();
@@ -57,7 +61,10 @@ export function SetTimeDialog({
       toast.success(`${reference} placed — the turnover is covered`);
       setOpen(false);
     },
-    onError: error => toast.error(error.message || "Couldn't place it there"),
+    onError: error => {
+      toast.error(error.message || "Couldn't place it there");
+      if (moving) surcharge.refetch();
+    },
   });
 
   return (
@@ -118,13 +125,14 @@ export function SetTimeDialog({
               ))}
             </div>
           )}
+          {surcharge.panel}
           <Button
             className="w-full rounded-xl"
-            disabled={!date || !time || schedule.isPending}
-            onClick={() => schedule.mutate({ id: bookingId, date, time })}
+            disabled={!date || !time || schedule.isPending || (moving && !surcharge.ready)}
+            onClick={() => schedule.mutate({ id: bookingId, date, time, ...surcharge.decision })}
           >
             {schedule.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-            Place turnover
+            Place turnover{surcharge.buttonSuffix}
           </Button>
         </div>
       </DialogContent>

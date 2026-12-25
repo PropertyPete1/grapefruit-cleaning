@@ -17,6 +17,7 @@
 import { composeAddress } from "@shared/property";
 import { deriveInvoicePaymentStatus, INVOICE_PAYMENT_STATUS_LABELS } from "@shared/paymentStatus";
 import { en } from "@/i18n/translations/en";
+import { surchargeLabel, surchargeOfBooking } from "@shared/surcharge";
 import { SERVICE_LABELS, fmtDate, fmtMoney } from "./adminShared";
 
 export type InvoiceBookingContext = {
@@ -40,6 +41,10 @@ export type InvoiceBookingContext = {
   extras: string | null;
   notes: string | null;
   addons: { nameEn: string; quantity: number }[];
+  /** The holiday / surge rate inside the booking's total, from its snapshot. */
+  surchargePercent?: number | null;
+  surchargeAmountCents?: number | null;
+  surchargeLabelEn?: string | null;
 };
 
 export type InvoiceCustomerContext = {
@@ -198,6 +203,15 @@ function customerRows(customer: InvoiceCustomerContext | null, withAddress: bool
   return rows;
 }
 
+/** "Holiday rate (+20%) — $26.00, included in the booking total", or no row at all. */
+function surchargeRows(booking: InvoiceBookingContext): ContextRow[] {
+  const surcharge = surchargeOfBooking(booking);
+  if (!surcharge || surcharge.amountCents <= 0) return [];
+  return [
+    { label: surchargeLabel(surcharge, "en"), value: `${fmtMoney(surcharge.amountCents / 100)}, included in the booking total` },
+  ];
+}
+
 export function describeInvoiceContext(invoice: InvoiceContextInput): InvoiceContextView {
   const { booking, customer } = invoice;
 
@@ -260,7 +274,7 @@ export function describeInvoiceContext(invoice: InvoiceContextInput): InvoiceCon
       { label: "Booking", value: `${booking.reference} · ${booking.status.replace(/_/g, " ")}` },
     ],
     customer: customerRows(customer, false),
-    payment: paymentRows(invoice),
+    payment: [...paymentRows(invoice), ...surchargeRows(booking)],
     notes: booking.notes?.trim() ? booking.notes : null,
   };
 }

@@ -41,6 +41,7 @@ import {
 } from "./emails";
 import { EXTRA_NAMES, loadPricingConfig, SERVICE_NAMES } from "./routers/booking";
 import type { CleaningType } from "@shared/pricing";
+import type { SurchargeSnapshotRow } from "@shared/surcharge";
 import { getStripe } from "./stripe";
 import { sendTipRequestEmailSafely } from "./tip";
 import {
@@ -55,6 +56,7 @@ import {
   type InvoiceLineItem,
 } from "@shared/invoiceItems";
 import { centsToDollars, dollarsToCents } from "@shared/money";
+import { surchargeEmailLine } from "./surcharge";
 import { assertNoDuplicateAddons } from "./addonRules";
 import { loadAddonCatalog, resolveSelectedAddons } from "./addonCatalog";
 import type { ExtraId } from "@shared/pricing";
@@ -166,7 +168,7 @@ export function balanceDueForBooking(
   return centsToDollars(Math.max(0, totalCents - depositCents));
 }
 
-function toBalanceEmailData(
+export function toBalanceEmailData(
   booking: Booking,
   customer: Customer,
   invoice: InvoiceEmailFacts,
@@ -195,6 +197,9 @@ function toBalanceEmailData(
     paymentPreference: (invoice.paymentPreference ?? booking.paymentPreference ?? null) as "online" | "cash" | null,
     cashUrl: cashChoiceUrl(payUrl),
     total: bookingTotal,
+    // Explains the total rather than adding to it: the service line, or the
+    // balance itself, already contains the holiday rate.
+    surcharge: surchargeEmailLine(booking, locale),
     deposit: bookingDeposit,
     balance: invoiceAmount,
     // The itemization, when this invoice has one: the base service line plus
@@ -415,7 +420,7 @@ export async function createBalanceCheckoutSession(args: {
   };
   /** Absent for a manual invoice, which has no job behind it. */
   booking?: Pick<Booking, "id" | "reference" | "serviceType" | "locale" | "scheduledDate"> &
-    Partial<Pick<Booking, "depositAmount" | "depositAmountCents" | "stripePaymentIntentId">>;
+    Partial<Pick<Booking, "depositAmount" | "depositAmountCents" | "stripePaymentIntentId"> & SurchargeSnapshotRow>;
   customerEmail: string;
   origin: string;
   now?: Date;
@@ -445,6 +450,12 @@ export async function createBalanceCheckoutSession(args: {
     stripePaymentIntentId: booking.stripePaymentIntentId,
   });
   const payUrl = balancePayUrl(origin, invoice.payToken ?? "");
+  // Named in the description, not as its own Stripe line: the amount billed is
+  // net of the deposit, so the parts would not add up to it.
+  const surcharge = surchargeEmailLine(booking, locale);
+  const surchargeNote = surcharge
+    ? ` · ${locale === "es" ? "Incluye" : "Includes"} ${surcharge.label} — $${surcharge.amount.toFixed(2)}`
+    : "";
 
   return getStripe().checkout.sessions.create({
     mode: "payment",
@@ -468,8 +479,8 @@ export async function createBalanceCheckoutSession(args: {
       fullPayment,
       description: booking
         ? locale === "es"
-          ? `${reference} · Reserva ${booking.reference}`
-          : `${reference} · Booking ${booking.reference}`
+          ? `${reference} · Reserva ${booking.reference}${surchargeNote}`
+          : `${reference} · Booking ${booking.reference}${surchargeNote}`
         : manualAddress
           ? `${reference} · ${manualAddress}`
           : reference,

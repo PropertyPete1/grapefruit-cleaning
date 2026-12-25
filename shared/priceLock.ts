@@ -201,16 +201,17 @@ export function findLockedCustomer<T extends GrandfatheredCustomerRow & { email:
 
 /**
  * The per-visit figure a past booking shows the customer paid — the total with
- * that visit's extras taken back out when the exact snapshot exists, so the
- * owner's dialog prefills the rate itself rather than a total that happened to
- * include an oven.
+ * that visit's extras and any holiday surcharge taken back out when the exact
+ * snapshot exists, so the owner's dialog prefills the rate itself rather than a
+ * total that happened to include an oven or fall on Christmas.
  */
 export function paidPerVisitCents(booking: {
   totalAmount: number;
   totalAmountCents: number | null;
   addonsAmountCents: number | null;
+  surchargeAmountCents?: number | null;
 }): number {
   const total = booking.totalAmountCents ?? Math.round(booking.totalAmount * 100);
   const extras = booking.addonsAmountCents ?? 0;
-  return Math.max(0, total - extras);
+  return Math.max(0, total - extras - (booking.surchargeAmountCents ?? 0));
 }
