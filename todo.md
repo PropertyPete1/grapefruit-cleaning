@@ -580,8 +580,10 @@ Production proof: release checkpoint `e06e3f04` serves PR #26 parent `7b572e99fd
 - [x] Prove all seven nullable columns and the exact migration journal record: id `9061372`, created_at `1798149422103`, SHA-256 `070f483e364e0ab796f94644ede84a1bfb92a0a079d9ad24f6f7b9c05518b55f`
 - [x] Confirm both surge ranges seeded and all 62 existing bookings unchanged; all six new booking surcharge fields remain NULL (no backfill)
 - [x] Validate 37 focused surcharge tests, clean TypeScript, full suite 1,835 passed / 4 skipped, and production build
-- [ ] Save the deployment checkpoint, publish and prove a genuine fresh production restart with `/api/version`
-- [ ] Open live EN and ES residential quotes for 2026-12-25 and verify the separate +50% holiday-rate line, without submitting a quote or booking
-- [ ] Reconfirm production journal, unchanged bookings, and GitHub/managed-source alignment
+- [x] Save the deployment checkpoint, publish and prove a genuine fresh production restart with `/api/version`
+- [x] Open live EN and ES residential quotes for 2026-12-25 and verify the separate +50% holiday-rate line, without submitting a quote or booking
+- [x] Reconfirm production journal, unchanged bookings, and GitHub/managed-source alignment
 
 Pre-release production version: PR #26 parent `7b572e99fd867c01faffdfcd1a5da6b6a9ea4326`, startedAt `2026-12-18T13:40:08.690Z`. No existing booking, invoice, payment, or customer record was manually changed. Migration 0037 only adds nullable fields and inserts the surge_pricing setting with INSERT IGNORE.
+
+Production proof: functional checkpoint `d3aed79c9bc8215de8770f8a1f1acfd831f069b6` deployed successfully; all three production domains report parentCommit `573b1bdc6eb76393bf79d833f932731978e738a1`, builtAt `2026-12-25T19:03:38.516Z`, fresh startedAt `2026-12-25T19:05:12.171Z`, env production. Direct uncached curl returned HTTP 200; deployment logs confirm the new server startup. Live EN `/en/quote` and ES `/es/cotizacion` both selected residential cleaning and `2026-12-25`, showing separate `Christmas & New Year's rate (+50%)` / `Tarifa de Navidad y Año Nuevo (+50%)` lines for $45, above the current live $89.99 base, total $134.99 (1 bed / 1 bath / 500 sqft, no add-ons). No customer details entered or submission performed. Post-deploy journal matches the SQL hash, all seven fields nullable; all 62 bookings are unchanged and retain NULL surcharge snapshots. Local source, managed origin/main and GitHub main matched functional checkpoint d3aed79 before this final tracking-only commit.
